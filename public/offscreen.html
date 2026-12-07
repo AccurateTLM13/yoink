@@ -4,6 +4,9 @@
   <title>Yoink Offscreen Engine</title>
 </head>
 <body>
-  <script src="offscreen.js"></script>
+  <!-- offscreen.js is a module: it imports the shared proof core (proof-core.js),
+       the same canonicalization the background worker and Studio UI use. -->
+  <script type="module" src="proof-core.js"></script>
+  <script type="module" src="offscreen.js"></script>
 </body>
 </html>

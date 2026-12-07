@@ -1,4 +1,4 @@
-import { CaptureSettings, HistoryItem } from '../types';
+import { CaptureSettings, CaptureAsset, HistoryIndexEntry } from '../types';
 import { saveToCustomFolder, dataUrlToBlob } from './saveDestination';
 export { dataUrlToBlob };
 
@@ -66,21 +66,25 @@ function cacheFullImage(key: string, dataUrl: string): void {
   }
 }
 
-async function mutateExtensionHistory(action: string, payload: object): Promise<HistoryItem[] | null> {
+async function mutateExtensionHistory(action: string, payload: object): Promise<HistoryIndexEntry[] | null> {
   if (typeof chrome === 'undefined' || !chrome.runtime?.id || !chrome.runtime.sendMessage) return null;
   const response = await chrome.runtime.sendMessage({ action, payload });
   if (response?.error) throw new Error(response.error);
   if (!Array.isArray(response?.history)) throw new Error('Could not update capture history.');
-  return response.history as HistoryItem[];
+  return response.history as HistoryIndexEntry[];
 }
 
 /**
- * Generate a downscaled thumbnail from full dataUrl for fast index rendering
+ * Generate a downscaled thumbnail from full dataUrl for fast index rendering.
+ *
+ * AUD-017: returns '' on every failure path — the full dataUrl is NEVER
+ * returned as a stand-in, so a failed thumbnail can no longer smuggle a
+ * multi-megabyte original into the history index.
  */
 export async function createThumbnail(dataUrl: string, targetWidth: number = 720): Promise<string> {
   if (!dataUrl) return '';
   if (typeof document === 'undefined' || typeof Image === 'undefined') {
-    return dataUrl;
+    return '';
   }
 
   return new Promise((resolve) => {
@@ -98,41 +102,37 @@ export async function createThumbnail(dataUrl: string, targetWidth: number = 720
         canvas.width = targetW;
         canvas.height = targetH;
         const ctx = canvas.getContext('2d');
-        if (!ctx) return resolve(dataUrl);
+        if (!ctx) return resolve('');
 
         ctx.imageSmoothingEnabled = true;
         ctx.imageSmoothingQuality = 'high';
         ctx.drawImage(img, 0, 0, width, cropHeight, 0, 0, targetW, targetH);
         resolve(canvas.toDataURL('image/jpeg', 0.92));
       } catch {
-        resolve(dataUrl);
+        resolve('');
       }
     };
-    img.onerror = () => resolve(dataUrl);
+    img.onerror = () => resolve('');
     img.src = dataUrl;
   });
 }
 
 /**
- * Save full resolution image separately under dedicated key
+ * Dev-browser fallback only (no extension worker exists): mirrors the full
+ * image into localStorage so on-demand retrieval keeps working outside the
+ * extension. In the extension, the background worker is the single writer for
+ * `yoink_full_*` keys (AUD-003) and this path is never taken.
  */
-export async function saveFullResolutionImage(id: string, dataUrl: string): Promise<void> {
-  const key = `${FULL_IMAGE_PREFIX}${id}`;
-  cacheFullImage(key, dataUrl);
-
-  try {
-    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-      await chrome.storage.local.set({ [key]: dataUrl });
-      return;
-    }
-  } catch (e) {
-    throw new Error('Could not save the original image to the gallery.', { cause: e });
+async function saveFullResolutionImageLocal(id: string, dataUrl: string): Promise<void> {
+  if (typeof localStorage === 'undefined') {
+    // No non-extension store exists (server/test contexts): degrade
+    // gracefully instead of failing the capture, matching the split's
+    // original behavior.
+    return;
   }
-
+  const key = `${FULL_IMAGE_PREFIX}${id}`;
   try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(key, dataUrl);
-    }
+    localStorage.setItem(key, dataUrl);
   } catch (e) {
     throw new Error('Could not save the original image to the gallery.', { cause: e });
   }
@@ -163,13 +163,6 @@ export async function getFullResolutionImage(id: string): Promise<string | null>
         return local;
       }
     }
-  } catch {}
-
-  // Fallback to checking the history item directly
-  try {
-    const history = await getStoredHistory();
-    const item = history.find((i) => i.id === id);
-    if (item && item.dataUrl && item.dataUrl.length > 0) return item.dataUrl;
   } catch {}
 
   return null;
@@ -236,14 +229,14 @@ export async function saveStoredSettings(settings: CaptureSettings): Promise<voi
 }
 
 /**
- * Load capture history metadata. Index items store lightweight metadata;
- * full-resolution images are retrieved on demand via getFullResolutionImage.
+ * Load capture history metadata (slim index entries; AUD-017).
+ * Full-resolution images are retrieved on demand via getFullResolutionImage.
  */
-export async function getStoredHistory(): Promise<HistoryItem[]> {
+export async function getStoredHistory(): Promise<HistoryIndexEntry[]> {
   try {
     if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
       const result = await chrome.storage.local.get([HISTORY_KEY]);
-      return Array.isArray(result?.[HISTORY_KEY]) ? (result[HISTORY_KEY] as HistoryItem[]) : [];
+      return Array.isArray(result?.[HISTORY_KEY]) ? (result[HISTORY_KEY] as HistoryIndexEntry[]) : [];
     }
   } catch (e) {
     console.warn('Chrome local storage history fetch failed', e);
@@ -253,7 +246,7 @@ export async function getStoredHistory(): Promise<HistoryItem[]> {
     if (typeof localStorage !== 'undefined') {
       const raw = localStorage.getItem(HISTORY_KEY);
       if (raw) {
-        const history: HistoryItem[] = JSON.parse(raw);
+        const history: HistoryIndexEntry[] = JSON.parse(raw);
         if (Array.isArray(history)) return history;
       }
     }
@@ -265,24 +258,36 @@ export async function getStoredHistory(): Promise<HistoryItem[]> {
 }
 
 /**
- * Save new item to history with lightweight indexing and separated full image storage.
+ * Save new item to history with lightweight indexing and separated full image
+ * storage. In the extension the background worker (the single storage writer,
+ * AUD-003) persists both the slim index entry and the `yoink_full_<id>` blob
+ * atomically; this function only routes the message and keeps an in-memory
+ * copy for instant previews.
  */
-export async function addHistoryItem(item: HistoryItem): Promise<HistoryItem[]> {
+export async function addHistoryItem(item: CaptureAsset): Promise<HistoryIndexEntry[]> {
   let thumb = item.thumbnailUrl;
   if (!thumb && item.dataUrl) {
     thumb = await createThumbnail(item.dataUrl);
   }
 
-  const effectiveThumb = thumb || item.dataUrl || '';
+  // AUD-017: a failed thumbnail is reported explicitly ('' + thumbnailFailed)
+  // and the full dataUrl is never stored as the preview fallback.
+  const effectiveThumb = thumb || '';
+  const thumbnailFailed = !effectiveThumb;
 
-  const extensionHistory = await mutateExtensionHistory('HISTORY_ADD', { item: { ...item, thumbnailUrl: effectiveThumb } });
+  const extensionHistory = await mutateExtensionHistory('HISTORY_ADD', {
+    item: { ...item, thumbnailUrl: effectiveThumb, thumbnailFailed },
+  });
   if (extensionHistory) {
     cacheFullImage(`${FULL_IMAGE_PREFIX}${item.id}`, item.dataUrl);
     return extensionHistory;
   }
-  if (item.dataUrl) await saveFullResolutionImage(item.id, item.dataUrl);
 
-  const indexItem: HistoryItem = { ...item, thumbnailUrl: effectiveThumb, dataUrl: '' };
+  // Dev-browser fallback (no extension worker): localStorage only.
+  if (item.dataUrl) await saveFullResolutionImageLocal(item.id, item.dataUrl);
+
+  const { dataUrl: _payload, ...indexMeta } = item;
+  const indexItem: HistoryIndexEntry = { ...indexMeta, thumbnailUrl: effectiveThumb, thumbnailFailed };
 
   const current = await getStoredHistory();
   const updated = [indexItem, ...current.filter((i) => i.id !== item.id)];
@@ -300,8 +305,8 @@ export async function addHistoryItem(item: HistoryItem): Promise<HistoryItem[]> 
  */
 export async function updateStoredHistoryItem(
   id: string,
-  updates: Partial<HistoryItem>
-): Promise<HistoryItem[]> {
+  updates: Partial<HistoryIndexEntry>
+): Promise<HistoryIndexEntry[]> {
   const extensionHistory = await mutateExtensionHistory('HISTORY_UPDATE', { id, updates });
   if (extensionHistory) return extensionHistory;
   const current = await getStoredHistory();
@@ -324,7 +329,7 @@ export async function updateStoredHistoryItem(
 /**
  * Delete single history item and its full-resolution cache.
  */
-export async function deleteStoredHistoryItem(id: string): Promise<HistoryItem[]> {
+export async function deleteStoredHistoryItem(id: string): Promise<HistoryIndexEntry[]> {
   const key = `${FULL_IMAGE_PREFIX}${id}`;
   const extensionHistory = await mutateExtensionHistory('HISTORY_DELETE', { id });
   if (extensionHistory) {

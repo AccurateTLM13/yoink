@@ -15,7 +15,7 @@ describe('Proof Vault, Media Yoinker & Responsive Matrix formatting helpers', ()
       verified: true,
       status: 'authentic',
       summary: 'Valid',
-      hasMetadataProof: true,
+      hasContainerProof: true,
       hasPixelWatermark: true,
       hasIptcScreenCapture: true,
       signatureValid: true,
@@ -34,6 +34,17 @@ describe('Proof Vault, Media Yoinker & Responsive Matrix formatting helpers', ()
       headline: 'Verified derivative',
       stamp: 'ECDSA · DERIVATIVE',
     });
+
+    // AUD-004: images without an embedded LSB watermark report a container-only
+    // verdict instead of implying full pixel-level integrity.
+    assert.deepEqual(
+      formatProofVerdict({ ...base, hasPixelWatermark: false }),
+      {
+        tone: 'valid',
+        headline: 'Verified (container only)',
+        stamp: 'ECDSA · CONTAINER',
+      }
+    );
 
     assert.deepEqual(
       formatProofVerdict({ ...base, verified: false, status: 'tampered', pixelsIntact: false }),
@@ -64,7 +75,7 @@ describe('Proof Vault, Media Yoinker & Responsive Matrix formatting helpers', ()
         verified: false,
         status: 'unsigned',
         signatureValid: false,
-        hasMetadataProof: false,
+        hasContainerProof: false,
       }),
       {
         tone: 'neutral',

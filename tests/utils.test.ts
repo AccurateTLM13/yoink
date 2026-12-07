@@ -11,7 +11,6 @@ import {
   deleteStoredHistoryItem,
   clearStoredHistory,
   createThumbnail,
-  saveFullResolutionImage,
   getFullResolutionImage,
 } from '../src/utils/storage';
 import { formatFilename, isChromeExtension } from '../src/utils/capture';
@@ -304,11 +303,10 @@ describe('Storage Utilities', () => {
     assert.equal(afterDeleteFull, null);
   });
 
-  test('createThumbnail returns string gracefully', async () => {
+  test('createThumbnail reports failure explicitly instead of returning the full dataUrl (AUD-017)', async () => {
     const raw = 'data:image/png;base64,sample_string';
     const thumb = await createThumbnail(raw, 200);
-    assert.ok(typeof thumb === 'string');
-    assert.ok(thumb.length > 0);
+    assert.equal(thumb, '', 'a failed thumbnail must be an explicit empty state, never the original payload');
   });
 
   test('separated storage maintains slim history index and on-demand full image retrieval', async () => {
@@ -328,8 +326,12 @@ describe('Storage Utilities', () => {
     const history = await addHistoryItem(item);
     assert.equal(history.length, 1);
     assert.equal(history[0].id, 'slim_item_1');
-    assert.equal(history[0].dataUrl, '', 'dataUrl in index must be empty to prevent storage bloat');
-    assert.ok(history[0].thumbnailUrl && history[0].thumbnailUrl.length > 0, 'thumbnailUrl must be preserved in index');
+    // AUD-017: the payload field is stripped from the index entirely.
+    assert.ok(!('dataUrl' in history[0]), 'dataUrl must not be persisted in the history index');
+    // Thumbnail generation fails in Node (no DOM): explicit failure state,
+    // never a full-resolution fallback.
+    assert.equal(history[0].thumbnailUrl, '');
+    assert.equal(history[0].thumbnailFailed, true);
 
     // Verify full resolution is accessible via separated storage
     const retrievedFull = await getFullResolutionImage('slim_item_1');

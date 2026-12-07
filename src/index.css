@@ -97,32 +97,32 @@
 
 .type-ui {
   font-family: var(--font-sans);
-  font-size: 13px;
-  line-height: 1.4;
+  font-size: 14px;
+  line-height: 1.45;
   letter-spacing: 0;
   font-weight: 400;
 }
 
 .type-ui-medium {
   font-family: var(--font-sans);
-  font-size: 13px;
-  line-height: 1.4;
+  font-size: 14px;
+  line-height: 1.45;
   letter-spacing: 0;
   font-weight: 500;
 }
 
 .type-caption {
   font-family: var(--font-sans);
-  font-size: 12px;
-  line-height: 1.35;
+  font-size: 13px;
+  line-height: 1.4;
   letter-spacing: 0;
   font-weight: 500;
 }
 
 .type-mono {
   font-family: var(--font-mono);
-  font-size: 12px;
-  line-height: 1.4;
+  font-size: 13px;
+  line-height: 1.45;
   letter-spacing: 0;
   font-weight: 400;
   font-variant-numeric: tabular-nums;
@@ -130,8 +130,8 @@
 
 .type-mono-medium {
   font-family: var(--font-mono);
-  font-size: 12px;
-  line-height: 1.4;
+  font-size: 13px;
+  line-height: 1.45;
   letter-spacing: 0;
   font-weight: 500;
   font-variant-numeric: tabular-nums;

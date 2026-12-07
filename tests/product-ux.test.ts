@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import vm from 'node:vm';
+import { loadExtensionScript } from './vmSources';
 
 function worker() {
   const data: Record<string, any> = {};
@@ -12,7 +12,9 @@ function worker() {
     storage: { local: { get: async (key: string) => ({ [key]: data[key] }), set: async (values: object) => Object.assign(data, values), remove: async (keys: string[]) => keys.forEach(k => delete data[k]) }, sync: { get: async () => ({}) } },
   };
   const ctx = vm.createContext({ chrome, console, URL, Promise, Map, Set, Date, Math, Object, Array, Number, String, setTimeout, clearTimeout });
-  vm.runInContext(fs.readFileSync('public/background.js', 'utf8'), ctx);
+  // background.js imports the shared proof core as an ES module in production;
+  // the harness concatenates that core in front of the stripped source.
+  vm.runInContext(loadExtensionScript('background.js'), ctx);
   return { ctx, data };
 }
 

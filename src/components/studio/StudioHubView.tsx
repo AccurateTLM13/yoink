@@ -18,7 +18,7 @@ import {
   Smartphone,
   Upload,
 } from 'lucide-react';
-import type { CaptureSettings, FolderAccessState, HistoryItem } from '../../types';
+import type { CaptureSettings, FolderAccessState, HistoryIndexEntry } from '../../types';
 import type { OpenTabInfo } from '../../utils/capture';
 import {
   computeLibrarySummary,
@@ -31,7 +31,7 @@ import { CropReticleFrame } from './CropReticleFrame';
 import type { StudioView } from './StudioShell';
 
 interface StudioHubViewProps {
-  history: HistoryItem[];
+  history: HistoryIndexEntry[];
   settings: CaptureSettings;
   folderStatusState: FolderAccessState;
   openTabs: OpenTabInfo[];
@@ -52,8 +52,8 @@ interface StudioHubViewProps {
   onCaptureAllTabs: () => void;
   onCopyShortcut: (shortcut: string, label: string) => void;
   onNavigateView: (view: StudioView) => void;
-  onSelectItem: (item: HistoryItem) => void;
-  onSelectPreview: (item: HistoryItem) => void;
+  onSelectItem: (item: HistoryIndexEntry) => void;
+  onSelectPreview: (item: HistoryIndexEntry) => void;
   onImportClick: () => void;
 }
 
@@ -371,8 +371,8 @@ export const StudioHubView: React.FC<StudioHubViewProps> = ({
         )}
       </section>
 
-      {/* CAPTURE MODES COMMAND LIST (Raycast / Linear hairline rows) */}
-      <section aria-label="Capture modes" className="space-y-3">
+      {/* CAPTURE MODES COMMAND LIST (compact rows) */}
+      <section aria-label="Capture modes" className="space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="type-display-s text-[var(--ink)]">Capture modes</h2>
           <span className="type-mono text-[var(--ink-muted)]">
@@ -395,15 +395,15 @@ export const StudioHubView: React.FC<StudioHubViewProps> = ({
                   cmd.action();
                 }
               }}
-              className="px-4 py-3 flex items-center justify-between gap-3 hover:bg-[var(--canvas)] transition-colors cursor-pointer studio-focus"
+              className="px-3 py-2 flex items-center justify-between gap-2 hover:bg-[var(--canvas)] transition-colors cursor-pointer studio-focus"
             >
-              <div className="flex items-start gap-3 min-w-0 flex-1">
-                <span className="w-4 h-4 mt-0.5 text-[var(--ink-muted)] shrink-0 flex items-center justify-center">
+              <div className="flex items-center gap-2 min-w-0 flex-1">
+                <span className="w-4 h-4 text-[var(--ink-muted)] shrink-0 flex items-center justify-center">
                   {cmd.icon}
                 </span>
-                <div className="min-w-0 space-y-1">
-                  <div className="type-body-medium text-[var(--ink)]">{cmd.title}</div>
-                  <p className="type-ui text-[var(--ink-muted)]">{cmd.description}</p>
+                <div className="min-w-0 space-y-0.5">
+                  <div className="type-ui-medium text-[var(--ink)]">{cmd.title}</div>
+                  <p className="type-caption text-[var(--ink-muted)]">{cmd.description}</p>
                 </div>
               </div>
 
@@ -430,7 +430,7 @@ export const StudioHubView: React.FC<StudioHubViewProps> = ({
                 </button>
               ) : (
                 <ChevronRight
-                  size={16}
+                  size={14}
                   strokeWidth={1.5}
                   className="text-[var(--ink-muted)] shrink-0"
                 />
@@ -441,27 +441,27 @@ export const StudioHubView: React.FC<StudioHubViewProps> = ({
       </section>
 
       {/* WORKSPACE TOOLS GRID */}
-      <section aria-label="Workspace tools" className="space-y-3">
+      <section aria-label="Workspace tools" className="space-y-2">
         <h2 className="type-display-s text-[var(--ink)]">Workspace tools</h2>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
           {workspaceTools.map((tool) => (
             <button
               key={tool.view}
               type="button"
               onClick={() => onNavigateView(tool.view)}
-              className="p-4 rounded-[12px] bg-[var(--surface)] border border-[var(--border)] hover:bg-[var(--canvas)] flex items-start justify-between gap-3 text-left cursor-pointer transition-colors studio-focus"
+              className="p-3 rounded-[12px] bg-[var(--surface)] border border-[var(--border)] hover:bg-[var(--canvas)] flex items-start justify-between gap-2 text-left cursor-pointer transition-colors studio-focus"
             >
-              <div className="flex items-start gap-3 min-w-0">
-                <span className="w-4 h-4 mt-0.5 text-[var(--ink-muted)] shrink-0 flex items-center justify-center">
+              <div className="flex items-start gap-2 min-w-0">
+                <span className="w-4 h-4 mt-0 text-[var(--ink-muted)] shrink-0 flex items-center justify-center">
                   {tool.icon}
                 </span>
-                <div className="min-w-0 space-y-1">
-                  <div className="type-body-medium text-[var(--ink)]">{tool.title}</div>
-                  <p className="type-ui text-[var(--ink-muted)]">{tool.description}</p>
+                <div className="min-w-0 space-y-0.5">
+                  <div className="type-ui-medium text-[var(--ink)]">{tool.title}</div>
+                  <p className="type-caption text-[var(--ink-muted)] line-clamp-2">{tool.description}</p>
                 </div>
               </div>
               <ChevronRight
-                size={16}
+                size={14}
                 strokeWidth={1.5}
                 className="text-[var(--ink-muted)] shrink-0 mt-0.5"
               />

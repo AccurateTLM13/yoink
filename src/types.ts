@@ -72,6 +72,14 @@ export interface CaptureSettings {
   captureAllWindows?: boolean; // Capture All Tabs across all open Chrome windows
 }
 
+export interface ProofIdentity {
+  keyFingerprint: string; // e.g. "8F3A-9C21-B40E"
+  pubRawB64Url: string; // 65-byte uncompressed P-256 public key in base64url
+  publicKeyJwk: JsonWebKey;
+  privateKeyJwk: JsonWebKey;
+  createdAt: number;
+}
+
 export interface YoinkProofParentRef {
   kid: string; // Original capture signer key fingerprint
   sig: string; // Original capture ECDSA signature
@@ -88,6 +96,7 @@ export interface YoinkProofManifest {
   pub: string; // base64url of 65-byte raw P-256 public key
   ph: string; // base64url of SHA-256 masked pixel digest
   bh?: string; // base64url of SHA-256 encoded visual bitstream digest (invariant to metadata chunks & display color profiles)
+  ah?: string; // base64url of SHA-256 signed alpha digest (AUD-004; absent on legacy manifests)
   ts: number; // capture timestamp (ms)
   w: number; // width in px
   h: number; // height in px
@@ -103,8 +112,8 @@ export interface ProofVerificationResult {
   verified: boolean;
   status: 'authentic' | 'tampered' | 'unsigned' | 'invalid_signature';
   summary: string;
-  hasMetadataProof: boolean;
-  hasPixelWatermark: boolean;
+  hasContainerProof: boolean; // Signed manifest embedded in PNG/JPEG/WebP metadata
+  hasPixelWatermark: boolean; // Invisible LSB watermark embedded in carrier pixels
   hasIptcScreenCapture: boolean;
   signatureValid: boolean;
   pixelsIntact: boolean;
@@ -115,18 +124,27 @@ export interface ProofVerificationResult {
   manifest?: YoinkProofManifest;
 }
 
-export interface HistoryItem {
+/**
+ * Slim history index entry persisted under `omnicapture_history`.
+ *
+ * AUD-017: the index never carries image payloads — full-resolution images are
+ * stored only under dedicated `yoink_full_<id>` keys by the background worker,
+ * and `thumbnailUrl` is a small preview (empty when generation failed, see
+ * `thumbnailFailed`), never a full-resolution fallback.
+ */
+export interface HistoryIndexEntry {
   id: string;
   title: string;
   url: string;
-  dataUrl: string;
-  thumbnailUrl?: string;
   timestamp: number;
   width: number;
   height: number;
   mode: CaptureMode;
   format: CaptureFormat;
   viewport?: { width: number; height: number; dpr: number; requestedWidth: number; requestedHeight: number };
+  thumbnailUrl?: string;
+  /** Explicit thumbnail-generation failure: render a placeholder, never a full image (AUD-017). */
+  thumbnailFailed?: boolean;
   fileSizeBytes?: number;
   ocrText?: string;
   proofKeyId?: string;
@@ -134,6 +152,24 @@ export interface HistoryItem {
   warning?: string;
   historySaved?: boolean;
 }
+
+/**
+ * Transient capture payload: index metadata plus the full-resolution image.
+ * Persisted only as the `yoink_full_<id>` blob by the background worker (the
+ * single storage writer, AUD-003); never embedded in the history index.
+ */
+export interface CaptureAsset extends HistoryIndexEntry {
+  dataUrl: string;
+}
+
+/**
+ * Legacy alias for flows that carry a full capture payload (capture results,
+ * annotation derivatives, imported files). Index entries are `HistoryIndexEntry`.
+ */
+export type HistoryItem = CaptureAsset;
+
+/** A slim index entry optionally carrying a transient full payload (preview modal). */
+export type PreviewableCapture = HistoryIndexEntry & { dataUrl?: string };
 
 export interface BatchFailure {
   target: string;

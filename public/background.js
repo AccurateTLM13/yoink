@@ -7,13 +7,20 @@
 // - Content scripts never receive screenshot pixels. Chunks stay in this worker.
 // - The offscreen document answers via sendResponse. It never broadcasts results.
 // - History writes are serialized. The history index never stores full images.
+// - This worker is the single Yoink Proof identity authority (AUD-001): it is the
+//   only context that generates signing keys, serialized behind a storage-backed
+//   lease lock. UI contexts request identities via PROOF_GET_IDENTITY.
+//
+// NOTE: keep the proof-core import below on a single line — the test harness
+// strips import lines when evaluating this file inside a classic-script VM.
+
+import { PROOF_STORAGE_KEY, generateProofIdentity, isValidProofIdentity, proofIdentityFingerprintMatches } from './proof-core.js';
 
 const OFFSCREEN_URL = chrome.runtime.getURL('offscreen.html');
 const EXT_ORIGIN = chrome.runtime.getURL('');
 const IDLE_ALARM = 'yoink-offscreen-idle';
 const HISTORY_KEY = 'omnicapture_history';
 const SETTINGS_KEY = 'omnicapture_settings';
-const PROOF_IDENTITY_KEY = 'yoink_proof_identity';
 const FOLDER_STATUS_KEY = 'yoink_folder_status';
 const FULL_PREFIX = 'yoink_full_';
 const MAX_CHUNKS = 80;
@@ -52,6 +59,9 @@ let activeJobs = 0;
 let lastCaptureAt = 0;
 let captureQueue = Promise.resolve();
 let historyQueue = Promise.resolve();
+let proofIdentityQueue = Promise.resolve();
+/** Cached signing identity; refreshed from chrome.storage.onChanged broadcasts. */
+let cachedProofIdentity = null;
 /** tabId -> { jobId, kind, settings, chunkCount, streamedCount, dataUrls, originalZoom } */
 const scrollSessions = new Map();
 
@@ -88,6 +98,21 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   onAlarm(alarm).catch((e) => console.warn('Offscreen idle cleanup failed:', e));
 });
 chrome.tabs.onRemoved.addListener((tabId) => abortScrollSession(tabId));
+// AUD-001: invalidate the cached proof identity whenever the authoritative
+// storage copy changes so every context converges without a reload.
+if (typeof chrome.storage !== 'undefined' && chrome.storage?.onChanged?.addListener) {
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local') return;
+    const change = changes && changes[PROOF_STORAGE_KEY];
+    if (!change) return;
+    cachedProofIdentity = isValidProofIdentity(change.newValue) ? change.newValue : null;
+  });
+}
+// AUD-003: reconcile orphaned yoink_full_* blobs once per worker startup so
+// deleted captures never linger in storage across restarts.
+withHistoryLock(reconcileHistoryStorage).catch((e) =>
+  console.warn('History reconciliation failed:', e)
+);
 
 // ---------------------------------------------------------------------------
 // Message routing
@@ -108,6 +133,22 @@ const ROUTES = {
   HISTORY_UPDATE: { from: 'page', run: (p) => mutateHistory('update', p) },
   HISTORY_DELETE: { from: 'page', run: (p) => mutateHistory('delete', p) },
   HISTORY_CLEAR: { from: 'page', run: () => mutateHistory('clear', {}) },
+
+  // Yoink Proof identity authority (AUD-001): UI contexts request the signing
+  // identity here; only this worker generates and writes identity storage.
+  PROOF_GET_IDENTITY: {
+    from: 'page',
+    run: async () => {
+      const identity = await getOrCreateProofIdentity();
+      return identity
+        ? { identity }
+        : { identity: null, error: 'A proof signing key could not be created in this browser profile.' };
+    },
+  },
+  PROOF_ADOPT_LEGACY_IDENTITY: {
+    from: 'page',
+    run: async (p) => ({ adopted: await adoptLegacyProofIdentity(p?.identity) }),
+  },
 
   // Yoink content script (top frame only)
   CAPTURE_VISIBLE_TAB: { from: 'content', run: (p, s) => handleChunkCapture(p, s) },
@@ -759,6 +800,9 @@ async function finishCapture(o) {
     url: o.url || '',
     dataUrl: o.dataUrl,
     thumbnailUrl,
+    // AUD-017: explicit thumbnail-failure state — the UI renders a placeholder
+    // instead of ever falling back to the full-resolution image.
+    ...(thumbnailUrl ? {} : { thumbnailFailed: true }),
     timestamp: Date.now(),
     width,
     height,
@@ -1911,50 +1955,134 @@ function sanitizeSettings(raw) {
 }
 
 // ---------------------------------------------------------------------------
-// Yoink Proof™ Cryptographic Identity (ECDSA P-256)
+// Yoink Proof™ Cryptographic Identity (ECDSA P-256) — single authority (AUD-001)
+//
+// This worker is the ONLY context that creates signing identities. Creation is
+// serialized two ways:
+//   1. an in-worker promise queue, so concurrent captures/messages share one
+//      get-or-create;
+//   2. a storage-backed lease lock (yoink_proof_identity_lock), so even two
+//      isolated worker instances racing on the same storage converge on a
+//      single key: only the lease holder generates, everyone else polls until
+//      the winner's identity lands in storage.
+// Every context (UI, worker) invalidates its cache from chrome.storage.onChanged
+// when the key changes, so a replaced identity propagates without reloads.
 // ---------------------------------------------------------------------------
-let cachedProofIdentity = null;
+const PROOF_IDENTITY_LOCK_KEY = 'yoink_proof_identity_lock';
+const PROOF_IDENTITY_LOCK_TTL_MS = 15000;
+const PROOF_IDENTITY_WAIT_MS = 20000;
+
+function withProofIdentityLock(fn) {
+  const p = proofIdentityQueue.then(fn, fn);
+  proofIdentityQueue = p.catch(() => {});
+  return p;
+}
+
+async function readStoredProofIdentity() {
+  try {
+    const res = await chrome.storage.local.get(PROOF_STORAGE_KEY);
+    const stored = res?.[PROOF_STORAGE_KEY];
+    return isValidProofIdentity(stored) ? stored : null;
+  } catch {
+    return null;
+  }
+}
+
+async function isIdentityLeaseHolder(holderId) {
+  try {
+    const res = await chrome.storage.local.get(PROOF_IDENTITY_LOCK_KEY);
+    return res?.[PROOF_IDENTITY_LOCK_KEY]?.holder === holderId;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Acquires the cross-instance lease. Two racing writers both `set`, but only
+ * the writer whose holder id survives the read-back owns the lock; the settle
+ * round then rejects anyone whose lease was silently overwritten.
+ */
+async function tryAcquireIdentityLease(holderId) {
+  try {
+    const now = Date.now();
+    const res = await chrome.storage.local.get(PROOF_IDENTITY_LOCK_KEY);
+    const lock = res?.[PROOF_IDENTITY_LOCK_KEY];
+    if (lock && lock.expires > now && lock.holder !== holderId) return false;
+    await chrome.storage.local.set({
+      [PROOF_IDENTITY_LOCK_KEY]: { holder: holderId, expires: now + PROOF_IDENTITY_LOCK_TTL_MS },
+    });
+    return await isIdentityLeaseHolder(holderId);
+  } catch {
+    return false;
+  }
+}
+
+async function releaseIdentityLease(holderId) {
+  try {
+    if (await isIdentityLeaseHolder(holderId)) {
+      await chrome.storage.local.remove(PROOF_IDENTITY_LOCK_KEY);
+    }
+  } catch {}
+}
 
 async function getOrCreateProofIdentity() {
-  if (cachedProofIdentity) return cachedProofIdentity;
-  try {
-    const res = await chrome.storage.local.get(PROOF_IDENTITY_KEY);
-    const stored = res?.[PROOF_IDENTITY_KEY];
-    if (stored?.keyFingerprint && stored?.privateKeyJwk && stored?.pubRawB64Url) {
+  if (typeof crypto === 'undefined' || !crypto?.subtle?.generateKey) return null;
+  return withProofIdentityLock(async () => {
+    if (cachedProofIdentity && isValidProofIdentity(cachedProofIdentity)) return cachedProofIdentity;
+    const stored = await readStoredProofIdentity();
+    if (stored) {
       cachedProofIdentity = stored;
       return stored;
     }
-  } catch {}
-  if (typeof crypto === 'undefined' || !crypto?.subtle?.generateKey) return null;
 
-  const keyPair = await crypto.subtle.generateKey(
-    { name: 'ECDSA', namedCurve: 'P-256' },
-    true,
-    ['sign', 'verify']
-  );
-  const publicKeyJwk = await crypto.subtle.exportKey('jwk', keyPair.publicKey);
-  const privateKeyJwk = await crypto.subtle.exportKey('jwk', keyPair.privateKey);
-  const pubRawBytes = new Uint8Array(await crypto.subtle.exportKey('raw', keyPair.publicKey));
-  const hashBytes = new Uint8Array(await crypto.subtle.digest('SHA-256', pubRawBytes));
-  const hex = Array.from(hashBytes.slice(0, 6))
-    .map((b) => b.toString(16).padStart(2, '0').toUpperCase())
-    .join('');
-  const keyFingerprint = `${hex.slice(0, 4)}-${hex.slice(4, 8)}-${hex.slice(8, 12)}`;
+    const holderId =
+      typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `holder-${Date.now()}`;
+    const deadline = Date.now() + PROOF_IDENTITY_WAIT_MS;
+    while (Date.now() < deadline) {
+      const existing = await readStoredProofIdentity();
+      if (existing) {
+        cachedProofIdentity = existing;
+        return existing;
+      }
+      if (await tryAcquireIdentityLease(holderId)) {
+        try {
+          // Settle round: a concurrent acquirer that overwrote the lease makes
+          // us back off so only one instance ever generates.
+          await sleep(150);
+          if (!(await isIdentityLeaseHolder(holderId))) continue;
+          const afterLock = await readStoredProofIdentity();
+          if (afterLock) {
+            cachedProofIdentity = afterLock;
+            return afterLock;
+          }
+          const identity = await generateProofIdentity();
+          await chrome.storage.local.set({ [PROOF_STORAGE_KEY]: identity }).catch(() => {});
+          cachedProofIdentity = identity;
+          return identity;
+        } finally {
+          await releaseIdentityLease(holderId);
+        }
+      }
+      await sleep(60);
+    }
+    console.warn('Timed out acquiring the proof identity lock.');
+    return null;
+  });
+}
 
-  let binary = '';
-  for (let i = 0; i < pubRawBytes.length; i++) binary += String.fromCharCode(pubRawBytes[i]);
-  const pubRawB64Url = btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-
-  const identity = {
-    keyFingerprint,
-    pubRawB64Url,
-    publicKeyJwk,
-    privateKeyJwk,
-    createdAt: Date.now(),
-  };
-  cachedProofIdentity = identity;
-  await chrome.storage.local.set({ [PROOF_IDENTITY_KEY]: identity }).catch(() => {});
-  return identity;
+/**
+ * Adopts a legacy identity (e.g. the pre-AUD-001 localStorage copy handed over
+ * by the UI) only when no identity exists yet. The stored copy always wins.
+ */
+async function adoptLegacyProofIdentity(candidate) {
+  if (!(await proofIdentityFingerprintMatches(candidate))) return false;
+  return withProofIdentityLock(async () => {
+    const stored = await readStoredProofIdentity();
+    if (stored) return false;
+    await chrome.storage.local.set({ [PROOF_STORAGE_KEY]: candidate });
+    cachedProofIdentity = candidate;
+    return true;
+  }).catch(() => false);
 }
 
 async function buildProofContext(settings, url, title) {
@@ -1978,11 +2106,37 @@ async function buildProofContext(settings, url, title) {
 
 // ---------------------------------------------------------------------------
 // History storage (serialized, lightweight index)
+//
+// AUD-003: this worker is the SINGLE writer for both the history index and
+// the yoink_full_* blobs. Every mutation reconciles the two namespaces:
+// indexed ids are diffed against all full-image keys and unreferenced orphans
+// are deleted, so delayed events and failed writes can never leak storage.
 // ---------------------------------------------------------------------------
 function withHistoryLock(fn) {
   const p = historyQueue.then(fn, fn);
   historyQueue = p.catch(() => {});
   return p;
+}
+
+/**
+ * Reference reconciliation (AUD-003): deletes every yoink_full_* key that is
+ * not referenced by the history index. Runs inside the history lock (callers
+ * already hold it); safe with storage mocks that lack getKeys.
+ */
+async function reconcileHistoryStorage() {
+  const keys = chrome.storage.local.getKeys
+    ? await chrome.storage.local.getKeys()
+    : Object.keys(await chrome.storage.local.get(null));
+  const res = await chrome.storage.local.get(HISTORY_KEY);
+  const list = Array.isArray(res?.[HISTORY_KEY]) ? res[HISTORY_KEY].filter(Boolean) : [];
+  const referenced = new Set(list.map((item) => item && item.id).filter(Boolean));
+  const orphans = keys.filter(
+    (key) => key.startsWith(FULL_PREFIX) && !referenced.has(key.slice(FULL_PREFIX.length))
+  );
+  if (orphans.length > 0) {
+    await chrome.storage.local.remove(orphans);
+  }
+  return orphans.length;
 }
 
 function saveHistoryItem(item) {
@@ -1992,8 +2146,11 @@ function saveHistoryItem(item) {
     }
     const res = await chrome.storage.local.get(HISTORY_KEY);
     const list = Array.isArray(res?.[HISTORY_KEY]) ? res[HISTORY_KEY] : [];
-    const merged = [{ ...item, dataUrl: '' }, ...list.filter((x) => x && x.id !== item.id)];
+    // AUD-017: the index entry never carries the image payload.
+    const { dataUrl, ...indexEntry } = item;
+    const merged = [{ ...indexEntry }, ...list.filter((x) => x && x.id !== item.id)];
     await chrome.storage.local.set({ [FULL_PREFIX + item.id]: item.dataUrl, [HISTORY_KEY]: merged });
+    await reconcileHistoryStorage().catch(() => {});
     return merged;
   });
 }
@@ -2003,25 +2160,35 @@ function mutateHistory(operation, payload) {
     const res = await chrome.storage.local.get(HISTORY_KEY);
     const list = Array.isArray(res?.[HISTORY_KEY]) ? res[HISTORY_KEY] : [];
     if (operation === 'clear') {
-      await chrome.storage.local.remove([HISTORY_KEY, ...list.map((item) => FULL_PREFIX + item.id)]);
+      await chrome.storage.local.remove([HISTORY_KEY, ...list.map((item) => item && FULL_PREFIX + item.id)]);
+      await reconcileHistoryStorage().catch(() => {});
       return { history: [] };
     }
     const id = str(payload.id, 200);
     if (!id) throw new Error('Missing capture ID.');
     if (operation === 'update') {
       const updates = payload.updates && typeof payload.updates === 'object' ? payload.updates : {};
-      const history = list.map((item) => (item.id === id ? { ...item, ...updates, id: item.id, dataUrl: '' } : item));
+      const history = list.map((item) => {
+        if (item.id !== id) return item;
+        const { dataUrl, ...existing } = item;
+        return { ...existing, ...updates, id: item.id };
+      });
       await chrome.storage.local.set({ [HISTORY_KEY]: history });
       return { history };
     }
     const history = list.filter((item) => item.id !== id);
     await chrome.storage.local.set({ [HISTORY_KEY]: history });
     await chrome.storage.local.remove(FULL_PREFIX + id).catch((error) => console.warn('Image cleanup failed:', error));
+    await reconcileHistoryStorage().catch(() => {});
     return { history };
   });
 }
 
-/** One-time repair: move full images out of the index and delete orphaned blobs. */
+/**
+ * One-time repair (AUD-003 / AUD-017): move full images out of the index into
+ * yoink_full_* keys, slim the index entries (no dataUrl field), and DELETE
+ * orphaned full-image blobs that no index entry references.
+ */
 async function migrateStorage() {
   const keys = chrome.storage.local.getKeys
     ? await chrome.storage.local.getKeys()
@@ -2037,10 +2204,15 @@ async function migrateStorage() {
       toSet[k] = item.dataUrl;
       keySet.add(k);
     }
-    return { ...item, dataUrl: '' };
+    const { dataUrl, ...indexEntry } = item;
+    return indexEntry;
   });
 
   await chrome.storage.local.set({ ...toSet, [HISTORY_KEY]: slim });
+
+  // AUD-003: actually reclaim orphaned blobs — keys captured above may include
+  // unreferenced yoink_full_* leftovers from failed writes or delayed events.
+  await reconcileHistoryStorage().catch(() => {});
 }
 
 // ---------------------------------------------------------------------------

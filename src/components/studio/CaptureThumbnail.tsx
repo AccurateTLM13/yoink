@@ -1,59 +1,37 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { Image as ImageIcon } from 'lucide-react';
-import type { HistoryItem } from '../../types';
-import { getFullResolutionImage } from '../../utils/storage';
+import type { HistoryIndexEntry } from '../../types';
 
 interface CaptureThumbnailProps {
-  item: HistoryItem;
+  item: HistoryIndexEntry;
   className?: string;
-  onResolvedFullDataUrl?: (dataUrl: string) => void;
+  /**
+   * Full image already resolved by the parent context (e.g. the capture
+   * inspector pane). CaptureThumbnail never fetches originals itself, so
+   * gallery cards can never pull multi-megabyte images into the index
+   * (AUD-017).
+   */
+  resolvedFullDataUrl?: string | null;
 }
 
 export const CaptureThumbnail: React.FC<CaptureThumbnailProps> = React.memo(
-  ({ item, className = 'w-full h-full object-cover object-top', onResolvedFullDataUrl }) => {
-    const initial =
-      item.dataUrl && item.dataUrl.length > 50000
-        ? item.dataUrl
-        : item.thumbnailUrl || item.dataUrl || null;
-    const [src, setSrc] = useState<string | null>(initial);
+  ({ item, className = 'w-full h-full object-cover object-top', resolvedFullDataUrl }) => {
+    // AUD-017: the preview priority is thumbnail -> parent-resolved original ->
+    // placeholder. The full dataUrl is never used as a thumbnail fallback and
+    // this component never fetches the full-resolution image on its own.
+    const src =
+      (item.thumbnailUrl && item.thumbnailUrl.length > 0 ? item.thumbnailUrl : null) ||
+      resolvedFullDataUrl ||
+      null;
     const [loadFailed, setLoadFailed] = useState(false);
-
-    useEffect(() => {
-      let mounted = true;
-      if (item.dataUrl && item.dataUrl.length > 50000) {
-        setSrc(item.dataUrl);
-        setLoadFailed(false);
-        return;
-      }
-      if (item.thumbnailUrl || item.dataUrl) {
-        setSrc(item.thumbnailUrl || item.dataUrl);
-        setLoadFailed(false);
-        return;
-      }
-
-      getFullResolutionImage(item.id)
-        .then((full) => {
-          if (!mounted) return;
-          if (full) {
-            setSrc(full);
-            setLoadFailed(false);
-            onResolvedFullDataUrl?.(full);
-          } else {
-            setLoadFailed(true);
-          }
-        })
-        .catch(() => {
-          if (mounted) setLoadFailed(true);
-        });
-
-      return () => {
-        mounted = false;
-      };
-    }, [item.id, item.dataUrl, item.thumbnailUrl, onResolvedFullDataUrl]);
 
     if (!src || loadFailed) {
       return (
-        <div className="w-full h-full flex items-center justify-center bg-[var(--canvas)] text-[var(--ink-muted)]">
+        <div
+          role="img"
+          aria-label={`${item.title || 'Capture'} preview unavailable`}
+          className="w-full h-full flex items-center justify-center bg-[var(--canvas)] text-[var(--ink-muted)]"
+        >
           <ImageIcon size={16} strokeWidth={1.5} aria-hidden="true" />
         </div>
       );
@@ -64,18 +42,7 @@ export const CaptureThumbnail: React.FC<CaptureThumbnailProps> = React.memo(
         src={src}
         alt={item.title || 'Captured screenshot'}
         loading="lazy"
-        onError={() => {
-          getFullResolutionImage(item.id)
-            .then((full) => {
-              if (full && full !== src) {
-                setSrc(full);
-                onResolvedFullDataUrl?.(full);
-              } else {
-                setLoadFailed(true);
-              }
-            })
-            .catch(() => setLoadFailed(true));
-        }}
+        onError={() => setLoadFailed(true)}
         className={className}
       />
     );

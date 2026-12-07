@@ -15,9 +15,10 @@ import {
   setDirectoryHandleStoreForTesting,
 } from '../src/utils/saveDestination';
 import { downloadDataUrl, DEFAULT_SETTINGS } from '../src/utils/storage';
+import { loadExtensionScript } from './vmSources';
 
-const BG_CODE = fs.readFileSync('./public/background.js', 'utf8');
-const OFFSCREEN_CODE = fs.readFileSync('./public/offscreen.js', 'utf8');
+const BG_CODE = loadExtensionScript('background.js');
+const OFFSCREEN_CODE = loadExtensionScript('offscreen.js');
 
 function createMockDirectoryHandle(options: {
   name?: string;

@@ -14,8 +14,11 @@ import {
   captureMultiSize,
 } from '../src/utils/capture';
 import { DEFAULT_SETTINGS } from '../src/utils/storage';
+import { loadExtensionScript } from './vmSources';
 
-const BG_CODE = fs.readFileSync('./public/background.js', 'utf8');
+// background.js imports the shared proof core as an ES module in production;
+// the harness concatenates that core in front of the stripped source.
+const BG_CODE = loadExtensionScript('background.js');
 
 describe('Phase 2: Architecture, Shared Logic & Target-Tab Capture APIs', () => {
   it('isCapturableWebUrl filters out internal browser, extension, and Chrome Web Store URLs', () => {

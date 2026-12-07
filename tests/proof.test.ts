@@ -1,8 +1,8 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { generateProofIdentity } from '../src/utils/proof-core.js';
 import {
   IPTC_SCREEN_CAPTURE_URI,
-  generateProofIdentity,
   computeMaskedPixelHash,
   computeVisualBitstreamHash,
   stripYoinkAndColorChunks,

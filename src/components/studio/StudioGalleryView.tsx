@@ -13,7 +13,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import type { BatchReport, CaptureMode, CaptureSettings, HistoryItem } from '../../types';
+import type { BatchReport, CaptureMode, CaptureSettings, HistoryIndexEntry } from '../../types';
 import {
   computeLibrarySummary,
   filterHistoryItems,
@@ -41,15 +41,15 @@ const ORDERED_MODES: CaptureMode[] = [
 ];
 
 interface StudioGalleryViewProps {
-  history: HistoryItem[];
+  history: HistoryIndexEntry[];
   settings: CaptureSettings;
   selectedItemId: string | null;
   hasInspectorPrimaryCta: boolean;
   recentBatchReport?: BatchReport | null;
   onDismissBatchBanner?: () => void;
-  onSelectItem: (item: HistoryItem) => void;
-  onSelectPreview: (item: HistoryItem) => void;
-  onSelectAnnotate: (item: HistoryItem) => void;
+  onSelectItem: (item: HistoryIndexEntry) => void;
+  onSelectPreview: (item: HistoryIndexEntry) => void;
+  onSelectAnnotate: (item: HistoryIndexEntry) => void;
   onClearAll: () => void | Promise<void>;
   onImportFiles: (files: File[]) => void;
 }
@@ -88,8 +88,10 @@ export const StudioGalleryView: React.FC<StudioGalleryViewProps> = ({
     [history, search, activeFilter]
   );
 
-  const resolveOriginal = async (item: HistoryItem): Promise<string | null> => {
-    const src = (await getFullResolutionImage(item.id)) || item.dataUrl;
+  const resolveOriginal = async (item: HistoryIndexEntry): Promise<string | null> => {
+    // AUD-017: on-demand original for explicit copy/download actions only —
+    // never as a thumbnail fallback in the gallery grid.
+    const src = await getFullResolutionImage(item.id);
     if (!src) {
       setErrorNote(`Original image unavailable for ${item.title}. Preview thumbnail only.`);
       return null;
@@ -97,7 +99,7 @@ export const StudioGalleryView: React.FC<StudioGalleryViewProps> = ({
     return src;
   };
 
-  const handleCopy = async (e: React.MouseEvent, item: HistoryItem) => {
+  const handleCopy = async (e: React.MouseEvent, item: HistoryIndexEntry) => {
     e.stopPropagation();
     const src = await resolveOriginal(item);
     if (!src) return;
@@ -108,7 +110,7 @@ export const StudioGalleryView: React.FC<StudioGalleryViewProps> = ({
     }
   };
 
-  const handleDownload = async (e: React.MouseEvent, item: HistoryItem) => {
+  const handleDownload = async (e: React.MouseEvent, item: HistoryIndexEntry) => {
     e.stopPropagation();
     const src = await resolveOriginal(item);
     if (!src) return;
@@ -339,7 +341,7 @@ export const StudioGalleryView: React.FC<StudioGalleryViewProps> = ({
       </div>
 
       {/* Scrollable Gallery Content */}
-      <div className="flex-1 p-4 md:p-6 space-y-5">
+      <div className="flex-1 p-6 md:p-8 space-y-6">
         {showClearConfirm && (
           <div className="bg-[var(--surface)] border border-[var(--border)] rounded-[12px] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="space-y-1">

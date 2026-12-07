@@ -24,7 +24,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import type { AnnotationItem, AnnotationTool, HistoryItem } from '../types';
+import type { AnnotationItem, AnnotationTool, HistoryItem, PreviewableCapture } from '../types';
 import { renderAnnotations, createAnnotatedComposite } from '../utils/annotation';
 import {
   addHistoryItem,
@@ -39,11 +39,11 @@ import { formatDimensions } from '../utils/studioFormat';
 import { OcrDrawer } from './OcrDrawer';
 
 interface Props {
-  item: HistoryItem;
+  item: PreviewableCapture;
   imageSrc: string;
   onClose: () => void;
   onSaved?: (newItem: HistoryItem) => void;
-  onOcrSaved?: (updatedItem: HistoryItem) => void;
+  onOcrSaved?: (updatedItem: PreviewableCapture) => void;
 }
 
 // Canvas drawing ink colors (applied to drawn annotations, not UI chrome)
