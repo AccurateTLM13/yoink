@@ -324,7 +324,7 @@ export function stripYoinkAndColorChunks(bytes) {
         skip = true;
       } else if (type === 'tEXt' || type === 'iTXt') {
         const keySlice = bytes.subarray(offset + 8, Math.min(offset + 8 + len, offset + 40));
-        const keyStr = new TextDecoder().decode(keySlice);
+        const keyStr = new TextDecoder('utf-8', { fatal: false }).decode(keySlice);
         if (
           keyStr.startsWith('XML:com.adobe.xmp\0') ||
           keyStr.startsWith('DigitalSourceType\0') ||
@@ -377,7 +377,7 @@ export function stripYoinkAndColorChunks(bytes) {
 
       if (marker === 0xfe) {
         // COM segment
-        const head = new TextDecoder().decode(
+        const head = new TextDecoder('utf-8', { fatal: false }).decode(
           bytes.subarray(offset + 4, Math.min(segEnd, offset + 20))
         );
         if (head.startsWith('YOINK_PROOF:')) {
@@ -385,7 +385,7 @@ export function stripYoinkAndColorChunks(bytes) {
         }
       } else if (marker === 0xe1) {
         // APP1 segment
-        const body = new TextDecoder().decode(
+        const body = new TextDecoder('utf-8', { fatal: false }).decode(
           bytes.subarray(offset + 4, Math.min(segEnd, offset + 512))
         );
         if (body.startsWith('http://ns.adobe.com/xap/1.0/\0') && body.includes('yoink:')) {
@@ -441,7 +441,7 @@ export function stripYoinkAndColorChunks(bytes) {
       const paddedLen = chunkLen + (chunkLen & 1);
       const nextOffset = offset + 8 + paddedLen;
       if (fourCC === 'XMP ' && nextOffset <= bytes.length) {
-        const xmpText = new TextDecoder().decode(
+        const xmpText = new TextDecoder('utf-8', { fatal: false }).decode(
           bytes.subarray(offset + 8, Math.min(offset + 8 + chunkLen, offset + 512))
         );
         if (xmpText.includes('yoink:')) {
@@ -749,7 +749,7 @@ export function extractLsbWatermark(rgba) {
   }
 
   try {
-    const json = new TextDecoder().decode(payloadBytes);
+    const json = new TextDecoder('utf-8', { fatal: false }).decode(payloadBytes);
     const parsed = JSON.parse(json);
     return parsed && typeof parsed === 'object' && parsed.kid ? parsed : null;
   } catch {
@@ -990,7 +990,7 @@ export function extractContainerMetadata(bytes) {
         bytes[offset + 7]
       );
       if (type === 'tEXt' || type === 'iTXt') {
-        const textData = new TextDecoder().decode(bytes.subarray(offset + 8, offset + 8 + len));
+        const textData = new TextDecoder('utf-8', { fatal: false }).decode(bytes.subarray(offset + 8, offset + 8 + len));
         if (textData.includes(IPTC_SCREEN_CAPTURE_URI)) {
           hasIptcScreenCapture = true;
         }
@@ -1002,7 +1002,7 @@ export function extractContainerMetadata(bytes) {
           const m = textData.match(/yoink:ProofManifest="([^"]+)"/);
           if (m?.[1]) {
             try {
-              const json = new TextDecoder().decode(base64ToBytes(m[1]));
+              const json = new TextDecoder('utf-8', { fatal: false }).decode(base64ToBytes(m[1]));
               manifest = JSON.parse(json);
             } catch {}
           }
@@ -1043,7 +1043,7 @@ export function extractContainerMetadata(bytes) {
     const m = combined.match(/yoink:ProofManifest="([^"]+)"/);
     if (m?.[1]) {
       try {
-        const json = new TextDecoder().decode(base64ToBytes(m[1]));
+        const json = new TextDecoder('utf-8', { fatal: false }).decode(base64ToBytes(m[1]));
         manifest = JSON.parse(json);
       } catch {}
     }
