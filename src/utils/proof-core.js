@@ -23,6 +23,40 @@
 
 export const IPTC_SCREEN_CAPTURE_URI =
   'http://cv.iptc.org/newscodes/digitalsourcetype/screenCapture';
+
+/**
+ * Checks whether IPTC_SCREEN_CAPTURE_URI appears as a complete attribute value
+ * (bounded by non-URL characters), not as a substring of a larger URL.
+ * Prevents false positives from attacker-controlled URLs that merely contain
+ * the URI as a substring (e.g. http://evil.com/...cv.iptc.org/.../screenCapture).
+ * @param {string} text
+ * @returns {boolean}
+ */
+function containsIptcScreenCaptureValue(text) {
+  const uri = IPTC_SCREEN_CAPTURE_URI;
+  let idx = text.indexOf(uri);
+  while (idx !== -1) {
+    // Preceding char must not be a URL character
+    if (idx > 0) {
+      const prev = text[idx - 1];
+      if (/[a-zA-Z0-9:/._-]/.test(prev)) {
+        idx = text.indexOf(uri, idx + 1);
+        continue;
+      }
+    }
+    // Following char must not be a URL character
+    const endIdx = idx + uri.length;
+    if (endIdx < text.length) {
+      const next = text[endIdx];
+      if (/[a-zA-Z0-9:/._-]/.test(next)) {
+        idx = text.indexOf(uri, idx + 1);
+        continue;
+      }
+    }
+    return true;
+  }
+  return false;
+}
 export const PROOF_STORAGE_KEY = 'yoink_proof_identity';
 export const WATERMARK_CARRIER_PIXELS = 4096; // 4096 pixels * 3 RGB bits = 1,536 bytes capacity
 
@@ -991,7 +1025,7 @@ export function extractContainerMetadata(bytes) {
       );
       if (type === 'tEXt' || type === 'iTXt') {
         const textData = new TextDecoder('utf-8', { fatal: false }).decode(bytes.subarray(offset + 8, offset + 8 + len));
-        if (textData.includes(IPTC_SCREEN_CAPTURE_URI)) {
+        if (containsIptcScreenCaptureValue(textData)) {
           hasIptcScreenCapture = true;
         }
         if (type === 'tEXt' && textData.startsWith('yoink-proof\0')) {
@@ -1024,7 +1058,7 @@ export function extractContainerMetadata(bytes) {
       : '';
   const combined = textScan + '\n' + tailScan;
 
-  if (combined.includes(IPTC_SCREEN_CAPTURE_URI)) {
+  if (containsIptcScreenCaptureValue(combined)) {
     hasIptcScreenCapture = true;
   }
 

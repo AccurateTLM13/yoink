@@ -212,8 +212,9 @@ describe('AUD-007: golden proof vectors are byte-identical across UI, worker, an
     assert.equal(embedLsbWatermark(rgba, manifest), true);
     // Serialize AFTER embedding so the worker reconstructs the watermarked pixels.
     const watermarkedJson = JSON.stringify(Array.from(rgba));
+    worker.ctx.__testWatermarkedData = JSON.parse(watermarkedJson);
     const extracted = (await vm.runInContext(
-      `(() => { const extracted = extractLsbWatermark(new Uint8ClampedArray(${watermarkedJson})); return extracted; })()`,
+      `(() => { const extracted = extractLsbWatermark(new Uint8ClampedArray(__testWatermarkedData)); return extracted; })()`,
       worker.ctx
     )) as { kid?: string; sig?: string } | null;
     assert.ok(extracted, 'LSB watermark embedded by the UI must extract in the worker context');
@@ -239,10 +240,15 @@ describe('AUD-007: golden proof vectors are byte-identical across UI, worker, an
       timestamp: 1730000000000,
     };
 
+    offscreen.ctx.__testWidth = width;
+    offscreen.ctx.__testHeight = height;
+    offscreen.ctx.__testRgbaData = JSON.parse(rgbaJson);
+    offscreen.ctx.__testSignParams = signParams;
+
     const manifest = (await vm.runInContext(
       `signAndWatermarkOffscreenCanvas(
-        { width: ${width}, height: ${height}, getContext: () => ({ getImageData: () => ({ data: new Uint8ClampedArray(${rgbaJson}) }), putImageData() {} }) },
-        ${JSON.stringify(signParams)}
+        { width: __testWidth, height: __testHeight, getContext: () => ({ getImageData: () => ({ data: new Uint8ClampedArray(__testRgbaData) }), putImageData() {} }) },
+        __testSignParams
       )`,
       offscreen.ctx
     )) as Record<string, unknown>;
