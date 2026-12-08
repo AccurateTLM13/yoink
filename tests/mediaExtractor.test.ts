@@ -12,8 +12,11 @@ import {
   cancelMediaScan,
 } from '../src/utils/mediaExtractor';
 import { YoinkedMediaItem } from '../src/types';
+import { loadExtensionScript } from './vmSources';
 
-const BG_CODE = fs.readFileSync('./public/background.js', 'utf8');
+// background.js imports the shared proof core as an ES module in production;
+// the harness concatenates that core in front of the stripped source.
+const BG_CODE = loadExtensionScript('background.js');
 
 describe('Page Media Yoinker — Srcset, CSS Background, Format & Filter Utilities', () => {
   test('pickHighestResSrcset selects highest width descriptor (w) and resolves relative URLs', () => {

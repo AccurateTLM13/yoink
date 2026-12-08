@@ -1,5 +1,5 @@
 import React from 'react';
-import type { HistoryItem } from '../../types';
+import type { HistoryIndexEntry } from '../../types';
 import {
   computeAspectRatio,
   formatCaptureReadout,
@@ -8,10 +8,9 @@ import {
 import { CaptureThumbnail } from './CaptureThumbnail';
 
 interface CropReticleFrameProps {
-  item: HistoryItem;
+  item: HistoryIndexEntry;
   selected: boolean;
   resolvedFullDataUrl?: string | null;
-  onResolvedFullDataUrl?: (dataUrl: string) => void;
   showProofStamp?: boolean;
   fixedAspect?: number;
 }
@@ -29,11 +28,13 @@ export const CropReticleFrame: React.FC<CropReticleFrameProps> = React.memo(
     item,
     selected,
     resolvedFullDataUrl,
-    onResolvedFullDataUrl,
     showProofStamp = true,
     fixedAspect,
   }) => {
-    const aspectRatio = fixedAspect ?? computeAspectRatio(item.width, item.height);
+    const rawAspect = fixedAspect ?? computeAspectRatio(item.width, item.height);
+    // Tighter clamp for gallery vertical rhythm: extreme portraits and
+    // landscapes stay within a readable band so grid rows stay even.
+    const aspectRatio = Math.min(Math.max(rawAspect, 0.8), 1.6);
     const readout = formatCaptureReadout(item, resolvedFullDataUrl);
     const proofStamp = showProofStamp ? formatProofStamp(item) : null;
 
@@ -81,7 +82,7 @@ export const CropReticleFrame: React.FC<CropReticleFrameProps> = React.memo(
           <div className="w-full overflow-hidden bg-[var(--canvas)]" style={{ aspectRatio }}>
             <CaptureThumbnail
               item={item}
-              onResolvedFullDataUrl={onResolvedFullDataUrl}
+              resolvedFullDataUrl={resolvedFullDataUrl}
               className="w-full h-full object-cover object-top block"
             />
           </div>

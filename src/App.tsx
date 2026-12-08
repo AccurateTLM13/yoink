@@ -1,5 +1,14 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { BatchFailure, BatchIssue, BatchReport, CaptureSettings, FolderAccessState, HistoryItem } from './types';
+import React, { Suspense, useState, useEffect, useCallback, useRef } from 'react';
+import {
+  BatchFailure,
+  BatchIssue,
+  BatchReport,
+  CaptureSettings,
+  FolderAccessState,
+  HistoryIndexEntry,
+  HistoryItem,
+  PreviewableCapture,
+} from './types';
 import {
   DEFAULT_SETTINGS,
   getStoredSettings,
@@ -10,7 +19,6 @@ import {
   addHistoryItem,
   applyOptimalQualityPreset,
   getFullResolutionImage,
-  saveFullResolutionImage,
 } from './utils/storage';
 import { checkSavedDirectoryStatus, FOLDER_STATUS_KEY } from './utils/saveDestination';
 import { fileToHistoryItem } from './utils/upload';
@@ -26,7 +34,7 @@ import {
   isChromeExtension,
   OpenTabInfo,
 } from './utils/capture';
-import { getOrCreateProofIdentity } from './utils/proof';
+import { getOrCreateProofIdentity, PROOF_STORAGE_KEY } from './utils/proof';
 import { estimateBase64Bytes } from './utils/studioFormat';
 import {
   applyThemeToDocument,
@@ -36,23 +44,51 @@ import {
   toggleTheme,
 } from './utils/theme';
 import { QuickMenu } from './components/QuickMenu';
-import { UrlBatchModal } from './components/UrlBatchModal';
-import { HistoryDrawer } from './components/HistoryDrawer';
-import { OptionsDrawer } from './components/OptionsDrawer';
-import { MultiSizeModal } from './components/MultiSizeModal';
-import { ImagePreviewModal } from './components/ImagePreviewModal';
-import { VerifyModal } from './components/VerifyModal';
-import { MediaYoinkerModal } from './components/MediaYoinkerModal';
 import { StudioShell, StudioView } from './components/studio/StudioShell';
 import { StudioHubView } from './components/studio/StudioHubView';
-import { StudioGalleryView } from './components/studio/StudioGalleryView';
-import { CaptureInspector } from './components/studio/CaptureInspector';
 
-const indexItem = (item: HistoryItem): HistoryItem => ({
-  ...item,
-  fileSizeBytes: item.fileSizeBytes ?? estimateBase64Bytes(item.dataUrl),
-  dataUrl: '',
-});
+// Lazy-loaded heavy components — split into separate chunks so the initial
+// bundle only ships the shell and the default Studio Hub view.
+const UrlBatchModal = React.lazy(() =>
+  import('./components/UrlBatchModal').then((mod) => ({ default: mod.UrlBatchModal }))
+);
+const HistoryDrawer = React.lazy(() =>
+  import('./components/HistoryDrawer').then((mod) => ({ default: mod.HistoryDrawer }))
+);
+const OptionsDrawer = React.lazy(() =>
+  import('./components/OptionsDrawer').then((mod) => ({ default: mod.OptionsDrawer }))
+);
+const MultiSizeModal = React.lazy(() =>
+  import('./components/MultiSizeModal').then((mod) => ({ default: mod.MultiSizeModal }))
+);
+const ImagePreviewModal = React.lazy(() =>
+  import('./components/ImagePreviewModal').then((mod) => ({ default: mod.ImagePreviewModal }))
+);
+const VerifyModal = React.lazy(() =>
+  import('./components/VerifyModal').then((mod) => ({ default: mod.VerifyModal }))
+);
+const MediaYoinkerModal = React.lazy(() =>
+  import('./components/MediaYoinkerModal').then((mod) => ({ default: mod.MediaYoinkerModal }))
+);
+const StudioGalleryView = React.lazy(() =>
+  import('./components/studio/StudioGalleryView').then((mod) => ({ default: mod.StudioGalleryView }))
+);
+const CaptureInspector = React.lazy(() =>
+  import('./components/studio/CaptureInspector').then((mod) => ({ default: mod.CaptureInspector }))
+);
+
+/**
+ * Slims a capture into a gallery index entry (AUD-017): strips the transient
+ * dataUrl payload — the worker already persisted it under yoink_full_<id> —
+ * and keeps only lightweight metadata for the index.
+ */
+const indexItem = (item: PreviewableCapture): HistoryIndexEntry => {
+  const { dataUrl, ...meta } = item;
+  return {
+    ...meta,
+    fileSizeBytes: meta.fileSizeBytes ?? (dataUrl ? estimateBase64Bytes(dataUrl) : 0),
+  };
+};
 
 const getInitialView = (): StudioView => {
   if (typeof window !== 'undefined') {
@@ -84,9 +120,9 @@ export default function App() {
     return initialCount != null ? { count: initialCount, captured: [], skipped: [], failures: [] } : null;
   });
   const [settings, setSettings] = useState<CaptureSettings>(DEFAULT_SETTINGS);
-  const [history, setHistory] = useState<HistoryItem[]>([]);
+  const [history, setHistory] = useState<HistoryIndexEntry[]>([]);
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
-  const [previewItem, setPreviewItem] = useState<HistoryItem | null>(null);
+  const [previewItem, setPreviewItem] = useState<PreviewableCapture | null>(null);
   const [isAnnotatingDirectly, setIsAnnotatingDirectly] = useState(false);
   const [isOcrDirectly, setIsOcrDirectly] = useState(false);
   const [showVerifyModal, setShowVerifyModal] = useState(false);
@@ -105,7 +141,9 @@ export default function App() {
 
   const [theme, setTheme] = useState<ThemeMode>(() => resolveInitialTheme());
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sidebarWidth, setSidebarWidth] = useState(240);
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorWidth, setInspectorWidth] = useState(300);
   const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false);
   const [isCompactViewport, setIsCompactViewport] = useState(
     () => typeof window !== 'undefined' && window.innerWidth < 1024
@@ -282,6 +320,14 @@ export default function App() {
           if (changes[FOLDER_STATUS_KEY]?.newValue?.state) {
             setFolderStatusState(changes[FOLDER_STATUS_KEY].newValue.state);
           }
+          // AUD-001: the background worker is the sole identity authority —
+          // refresh the displayed key when it replaces the stored identity.
+          const identityChange = changes[PROOF_STORAGE_KEY];
+          if (identityChange?.newValue?.keyFingerprint) {
+            setProofKeyId(`#${identityChange.newValue.keyFingerprint}`);
+          } else if (identityChange && !identityChange.newValue) {
+            setProofKeyId('Generating…');
+          }
         }
       };
       chrome.storage.onChanged.addListener(listener);
@@ -293,9 +339,10 @@ export default function App() {
       const msgListener = (msg: any) => {
         if (msg.action === 'CAPTURE_FINISHED' && msg.payload?.item) {
           const item = msg.payload.item as HistoryItem;
-          if (item.dataUrl) {
-            saveFullResolutionImage(item.id, item.dataUrl).catch(() => {});
-          }
+          // AUD-003: the background worker is the single storage writer — it
+          // already persisted the index entry and the yoink_full_<id> blob.
+          // This listener only updates in-memory UI state; it never writes
+          // storage, so a delayed event can never resurrect a deleted capture.
           if (item.historySaved !== false) {
             setHistory((prev) => [indexItem(item), ...prev.filter((i) => i.id !== item.id)]);
           }
@@ -332,8 +379,9 @@ export default function App() {
         targetTabForCapture
       );
       setStatusMessage(item.warning || 'Full page capture complete');
-      if (item && item.dataUrl) {
-        saveFullResolutionImage(item.id, item.dataUrl).catch(() => {});
+      if (item) {
+        // AUD-003: the worker already persisted the index entry and the
+        // yoink_full_<id> blob; the UI only updates in-memory state.
         if (item.historySaved !== false) {
           setHistory((prev) => [indexItem(item), ...prev.filter((i) => i.id !== item.id)]);
         }
@@ -358,8 +406,9 @@ export default function App() {
       }
       const item = await captureVisible(settings, targetTabForCapture);
       setStatusMessage(item.warning || 'Visible viewport captured');
-      if (item && item.dataUrl) {
-        saveFullResolutionImage(item.id, item.dataUrl).catch(() => {});
+      if (item) {
+        // AUD-003: the worker already persisted the index entry and the
+        // yoink_full_<id> blob; the UI only updates in-memory state.
         if (item.historySaved !== false) {
           setHistory((prev) => [indexItem(item), ...prev.filter((i) => i.id !== item.id)]);
         }
@@ -382,8 +431,9 @@ export default function App() {
       }
       const item = await captureSelection(settings, targetTabForCapture);
       setStatusMessage(item.warning || 'Selection captured');
-      if (item && item.dataUrl) {
-        saveFullResolutionImage(item.id, item.dataUrl).catch(() => {});
+      if (item) {
+        // AUD-003: the worker already persisted the index entry and the
+        // yoink_full_<id> blob; the UI only updates in-memory state.
         if (item.historySaved !== false) {
           setHistory((prev) => [indexItem(item), ...prev.filter((i) => i.id !== item.id)]);
         }
@@ -406,8 +456,9 @@ export default function App() {
       }
       const item = await captureScrollingElement(settings, targetTabForCapture);
       setStatusMessage(item.warning || 'Scrollable element captured');
-      if (item && item.dataUrl) {
-        saveFullResolutionImage(item.id, item.dataUrl).catch(() => {});
+      if (item) {
+        // AUD-003: the worker already persisted the index entry and the
+        // yoink_full_<id> blob; the UI only updates in-memory state.
         if (item.historySaved !== false) {
           setHistory((prev) => [indexItem(item), ...prev.filter((i) => i.id !== item.id)]);
         }
@@ -427,8 +478,9 @@ export default function App() {
     try {
       const item = await captureDesktop(settings);
       setStatusMessage(item.warning || 'Screen captured');
-      if (item && item.dataUrl) {
-        saveFullResolutionImage(item.id, item.dataUrl).catch(() => {});
+      if (item) {
+        // AUD-003: the worker already persisted the index entry and the
+        // yoink_full_<id> blob; the UI only updates in-memory state.
         if (item.historySaved !== false) {
           setHistory((prev) => [indexItem(item), ...prev.filter((i) => i.id !== item.id)]);
         }
@@ -563,9 +615,9 @@ export default function App() {
   }, []);
 
   const handleSelectVerifyItem = useCallback(
-    async (item: HistoryItem) => {
+    async (item: HistoryIndexEntry) => {
       const fullUrl = await getFullResolutionImage(item.id);
-      const dataUrl = fullUrl || (item.dataUrl && item.dataUrl.length > 0 ? item.dataUrl : null) || item.thumbnailUrl;
+      const dataUrl = fullUrl || item.thumbnailUrl || null;
       if (!dataUrl) {
         setStatusMessage('The original image is unavailable.');
         return;
@@ -582,7 +634,7 @@ export default function App() {
   );
 
   const handleOpenAnnotation = useCallback(
-    (item: HistoryItem) => {
+    (item: HistoryIndexEntry) => {
       if (!isFullTab && typeof chrome !== 'undefined' && chrome.runtime?.id && chrome.tabs?.create) {
         const url = chrome.runtime.getURL(`index.html?tab=true&edit=${encodeURIComponent(item.id)}`);
         chrome.tabs.create({ url }).catch((error) => {
@@ -659,10 +711,18 @@ export default function App() {
     setTimeout(() => setCopiedShortcut(null), 2500);
   }, []);
 
-  const handleSelectStudioItem = useCallback((item: HistoryItem) => {
+  const handleSelectStudioItem = useCallback((item: HistoryIndexEntry) => {
     setSelectedItemId(item.id);
     setInspectorOpen(true);
     setMobileInspectorOpen(true);
+  }, []);
+
+  const handleResizeSidebar = useCallback((width: number) => {
+    setSidebarWidth(width);
+  }, []);
+
+  const handleResizeInspector = useCallback((width: number) => {
+    setInspectorWidth(width);
   }, []);
 
   const selectedItem = selectedItemId ? history.find((item) => item.id === selectedItemId) ?? null : null;
@@ -706,60 +766,64 @@ export default function App() {
 
     const inspectorRail =
       showInspectorSurface && !isCompactViewport ? (
-        <CaptureInspector
-          variant="rail"
-          item={selectedItem}
-          history={history}
-          settings={settings}
-          folderStatusState={folderStatusState}
-          proofKeyId={proofKeyId}
-          useAccentPrimaryCta={galleryUsesInspectorAccentCta}
-          showReticleInPreview={false}
-          onClose={() => setInspectorOpen(false)}
-          onSelectPreview={(item) => {
-            setIsAnnotatingDirectly(false);
-            setIsOcrDirectly(false);
-            setPreviewItem(item);
-          }}
-          onSelectAnnotate={handleOpenAnnotation}
-          onSelectOcr={(item) => {
-            setIsAnnotatingDirectly(false);
-            setIsOcrDirectly(true);
-            setPreviewItem(item);
-          }}
-          onSelectVerify={handleSelectVerifyItem}
-          onDeleteItem={handleDeleteHistoryItem}
-        />
+        <Suspense fallback={<div className="p-4 text-[var(--ink-muted)]">Loading…</div>}>
+          <CaptureInspector
+            variant="rail"
+            item={selectedItem}
+            history={history}
+            settings={settings}
+            folderStatusState={folderStatusState}
+            proofKeyId={proofKeyId}
+            useAccentPrimaryCta={galleryUsesInspectorAccentCta}
+            showReticleInPreview={false}
+            onClose={() => setInspectorOpen(false)}
+            onSelectPreview={(item) => {
+              setIsAnnotatingDirectly(false);
+              setIsOcrDirectly(false);
+              setPreviewItem(item);
+            }}
+            onSelectAnnotate={handleOpenAnnotation}
+            onSelectOcr={(item) => {
+              setIsAnnotatingDirectly(false);
+              setIsOcrDirectly(true);
+              setPreviewItem(item);
+            }}
+            onSelectVerify={handleSelectVerifyItem}
+            onDeleteItem={handleDeleteHistoryItem}
+          />
+        </Suspense>
       ) : null;
 
     const inspectorSheet =
       showInspectorSurface && isCompactViewport && mobileInspectorOpen && selectedItem ? (
-        <CaptureInspector
-          variant="sheet"
-          item={selectedItem}
-          history={history}
-          settings={settings}
-          folderStatusState={folderStatusState}
-          proofKeyId={proofKeyId}
-          useAccentPrimaryCta={view === 'history'}
-          showReticleInPreview={true}
-          onClose={() => setMobileInspectorOpen(false)}
-          onSelectPreview={(item) => {
-            setMobileInspectorOpen(false);
-            setIsAnnotatingDirectly(false);
-            setIsOcrDirectly(false);
-            setPreviewItem(item);
-          }}
-          onSelectAnnotate={handleOpenAnnotation}
-          onSelectOcr={(item) => {
-            setMobileInspectorOpen(false);
-            setIsAnnotatingDirectly(false);
-            setIsOcrDirectly(true);
-            setPreviewItem(item);
-          }}
-          onSelectVerify={handleSelectVerifyItem}
-          onDeleteItem={handleDeleteHistoryItem}
-        />
+        <Suspense fallback={<div className="p-4 text-[var(--ink-muted)]">Loading…</div>}>
+          <CaptureInspector
+            variant="sheet"
+            item={selectedItem}
+            history={history}
+            settings={settings}
+            folderStatusState={folderStatusState}
+            proofKeyId={proofKeyId}
+            useAccentPrimaryCta={view === 'history'}
+            showReticleInPreview={true}
+            onClose={() => setMobileInspectorOpen(false)}
+            onSelectPreview={(item) => {
+              setMobileInspectorOpen(false);
+              setIsAnnotatingDirectly(false);
+              setIsOcrDirectly(false);
+              setPreviewItem(item);
+            }}
+            onSelectAnnotate={handleOpenAnnotation}
+            onSelectOcr={(item) => {
+              setMobileInspectorOpen(false);
+              setIsAnnotatingDirectly(false);
+              setIsOcrDirectly(true);
+              setPreviewItem(item);
+            }}
+            onSelectVerify={handleSelectVerifyItem}
+            onDeleteItem={handleDeleteHistoryItem}
+          />
+        </Suspense>
       ) : null;
 
     return (
@@ -791,10 +855,14 @@ export default function App() {
           theme={theme}
           sidebarOpen={sidebarOpen}
           inspectorOpen={showInspectorSurface && inspectorOpen}
+          sidebarWidth={sidebarWidth}
+          inspectorWidth={inspectorWidth}
           showInspectorToggle={showInspectorSurface}
           onToggleTheme={handleToggleTheme}
           onToggleSidebar={setSidebarOpen}
           onToggleInspector={() => setInspectorOpen((open) => !open)}
+          onResizeSidebar={handleResizeSidebar}
+          onResizeInspector={handleResizeInspector}
           onSelectView={(next) => {
             if (next === 'verify') setVerifyTarget(null);
             setMobileInspectorOpen(false);
@@ -849,113 +917,128 @@ export default function App() {
           )}
 
           {view === 'history' && (
-            <StudioGalleryView
-              history={history}
-              settings={settings}
-              selectedItemId={selectedItem?.id ?? null}
-              hasInspectorPrimaryCta={galleryUsesInspectorAccentCta}
-              recentBatchReport={recentBatchReport}
-              onDismissBatchBanner={dismissBatchReport}
-              onSelectItem={handleSelectStudioItem}
-              onSelectPreview={(item) => {
-                setSelectedItemId(item.id);
-                setIsAnnotatingDirectly(false);
-                setIsOcrDirectly(false);
-                setPreviewItem(item);
-              }}
-              onSelectAnnotate={handleOpenAnnotation}
-              onClearAll={handleClearHistory}
-              onImportFiles={handleImportFiles}
-            />
+            <Suspense fallback={<div className="flex-1 items-center justify-center py-20 text-[var(--ink-muted)]">Loading captures…</div>}>
+              <StudioGalleryView
+                history={history}
+                settings={settings}
+                selectedItemId={selectedItem?.id ?? null}
+                hasInspectorPrimaryCta={galleryUsesInspectorAccentCta}
+                recentBatchReport={recentBatchReport}
+                onDismissBatchBanner={dismissBatchReport}
+                onSelectItem={handleSelectStudioItem}
+                onSelectPreview={(item) => {
+                  setSelectedItemId(item.id);
+                  setIsAnnotatingDirectly(false);
+                  setIsOcrDirectly(false);
+                  setPreviewItem(item);
+                }}
+                onSelectAnnotate={handleOpenAnnotation}
+                onClearAll={handleClearHistory}
+                onImportFiles={handleImportFiles}
+              />
+            </Suspense>
           )}
 
           {view === 'urllist' && (
-            <UrlBatchModal
-              settings={settings}
-              onBack={() => setView('menu')}
-              onFinished={handleBatchResults}
-              onPreview={(item) => setPreviewItem(item)}
-              isFullTab={true}
-            />
+            <Suspense fallback={<div className="flex-1 items-center justify-center py-20 text-[var(--ink-muted)]">Loading batch queue…</div>}>
+              <UrlBatchModal
+                settings={settings}
+                onBack={() => setView('menu')}
+                onFinished={handleBatchResults}
+                onPreview={(item) => setPreviewItem(item)}
+                isFullTab={true}
+              />
+            </Suspense>
           )}
 
           {view === 'multisize' && (
-            <MultiSizeModal
-              settings={settings}
-              onBack={() => setView('menu')}
-              onFinished={handleBatchResults}
-              onPreview={(item) => setPreviewItem(item)}
-              isFullTab={true}
-            />
+            <Suspense fallback={<div className="flex-1 items-center justify-center py-20 text-[var(--ink-muted)]">Loading responsive matrix…</div>}>
+              <MultiSizeModal
+                settings={settings}
+                onBack={() => setView('menu')}
+                onFinished={handleBatchResults}
+                onPreview={(item) => setPreviewItem(item)}
+                isFullTab={true}
+              />
+            </Suspense>
           )}
 
           {view === 'verify' && (
-            <VerifyModal
-              inline={true}
-              initialDataUrl={verifyTarget?.dataUrl}
-              initialTitle={verifyTarget?.title}
-            />
+            <Suspense fallback={<div className="flex-1 items-center justify-center py-20 text-[var(--ink-muted)]">Loading Proof Vault…</div>}>
+              <VerifyModal
+                inline={true}
+                initialDataUrl={verifyTarget?.dataUrl}
+                initialTitle={verifyTarget?.title}
+              />
+            </Suspense>
           )}
 
           {view === 'options' && (
-            <OptionsDrawer
-              settings={settings}
-              onBack={() => setView('menu')}
-              onSave={handleSaveSettings}
-              onOpenVerify={() => {
-                setVerifyTarget(null);
-                setView('verify');
-              }}
-              isFullTab={true}
-              highlightFolderPicker={highlightFolderPicker}
-            />
+            <Suspense fallback={<div className="flex-1 items-center justify-center py-20 text-[var(--ink-muted)]">Loading engine settings…</div>}>
+              <OptionsDrawer
+                settings={settings}
+                onBack={() => setView('menu')}
+                onSave={handleSaveSettings}
+                onOpenVerify={() => {
+                  setVerifyTarget(null);
+                  setView('verify');
+                }}
+                isFullTab={true}
+                highlightFolderPicker={highlightFolderPicker}
+              />
+            </Suspense>
           )}
 
           {view === 'media' && (
-            <MediaYoinkerModal
-              settings={settings}
-              isFullTab={true}
-              highlightFolderPicker={highlightFolderPicker}
-              onBack={() => setView('menu')}
-              onUpdateSettings={handleSaveSettings}
-              onSendToStudio={(newItem) => {
-                if (newItem.dataUrl) {
-                  saveFullResolutionImage(newItem.id, newItem.dataUrl).catch(() => {});
-                }
-                setHistory((prev) => [indexItem(newItem), ...prev.filter((i) => i.id !== newItem.id)]);
-                setSelectedItemId(newItem.id);
-                setIsAnnotatingDirectly(false);
-                setIsOcrDirectly(false);
-                setPreviewItem(newItem);
-              }}
-            />
+            <Suspense fallback={<div className="flex-1 items-center justify-center py-20 text-[var(--ink-muted)]">Loading page media yoinker…</div>}>
+              <MediaYoinkerModal
+                settings={settings}
+                isFullTab={true}
+                highlightFolderPicker={highlightFolderPicker}
+                onBack={() => setView('menu')}
+                onUpdateSettings={handleSaveSettings}
+                onSendToStudio={(newItem) => {
+                  // AUD-003: sendMediaItemToStudio already routed this capture
+                  // through the worker's single-writer history lock.
+                  setHistory((prev) => [indexItem(newItem), ...prev.filter((i) => i.id !== newItem.id)]);
+                  setSelectedItemId(newItem.id);
+                  setIsAnnotatingDirectly(false);
+                  setIsOcrDirectly(false);
+                  setPreviewItem(newItem);
+                }}
+              />
+            </Suspense>
           )}
         </StudioShell>
 
         {showVerifyModal && (
-          <VerifyModal
-            initialDataUrl={verifyTarget?.dataUrl}
-            initialTitle={verifyTarget?.title}
-            onClose={() => setShowVerifyModal(false)}
-          />
+          <Suspense fallback={<div className="p-4 text-[var(--ink-muted)]">Loading Proof Vault…</div>}>
+            <VerifyModal
+              initialDataUrl={verifyTarget?.dataUrl}
+              initialTitle={verifyTarget?.title}
+              onClose={() => setShowVerifyModal(false)}
+            />
+          </Suspense>
         )}
         {previewItem && (
-          <ImagePreviewModal
-            item={previewItem}
-            initialAnnotating={isAnnotatingDirectly}
-            initialOcr={isOcrDirectly}
-            maxSliceHeight={settings.maxSliceHeight}
-            onClose={() => {
-              setPreviewItem(null);
-              setIsAnnotatingDirectly(false);
-              setIsOcrDirectly(false);
-            }}
+          <Suspense fallback={<div className="p-4 text-[var(--ink-muted)]">Loading preview…</div>}>
+            <ImagePreviewModal
+              item={previewItem}
+              initialAnnotating={isAnnotatingDirectly}
+              initialOcr={isOcrDirectly}
+              maxSliceHeight={settings.maxSliceHeight}
+              onClose={() => {
+                setPreviewItem(null);
+                setIsAnnotatingDirectly(false);
+                setIsOcrDirectly(false);
+              }}
             onSaved={(newItem) => {
               setHistory((prev) => [indexItem(newItem), ...prev.filter((i) => i.id !== newItem.id)]);
               setSelectedItemId(newItem.id);
               setPreviewItem(newItem);
             }}
           />
+        </Suspense>
         )}
       </>
     );
@@ -1016,111 +1099,124 @@ export default function App() {
         )}
 
         {view === 'urllist' && (
-          <UrlBatchModal
-            settings={settings}
-            onBack={() => setView('menu')}
-            onFinished={handleBatchResults}
-            onPreview={(item) => setPreviewItem(item)}
-          />
+          <Suspense fallback={<div className="flex-1 items-center justify-center py-20 text-[var(--ink-muted)]">Loading batch queue…</div>}>
+            <UrlBatchModal
+              settings={settings}
+              onBack={() => setView('menu')}
+              onFinished={handleBatchResults}
+              onPreview={(item) => setPreviewItem(item)}
+            />
+          </Suspense>
         )}
 
         {view === 'multisize' && (
-          <MultiSizeModal
-            settings={settings}
-            onBack={() => setView('menu')}
-            onFinished={handleBatchResults}
-            onPreview={(item) => setPreviewItem(item)}
-          />
+          <Suspense fallback={<div className="flex-1 items-center justify-center py-20 text-[var(--ink-muted)]">Loading responsive matrix…</div>}>
+            <MultiSizeModal
+              settings={settings}
+              onBack={() => setView('menu')}
+              onFinished={handleBatchResults}
+              onPreview={(item) => setPreviewItem(item)}
+            />
+          </Suspense>
         )}
 
         {view === 'history' && (
-          <HistoryDrawer
-            history={history}
-            onBack={() => {
-              setRecentBatchReport(null);
-              setView('menu');
-            }}
-            recentBatchReport={recentBatchReport}
-            onDismissBatchBanner={dismissBatchReport}
-            onSelectPreview={(item) => {
-              setIsAnnotatingDirectly(false);
-              setIsOcrDirectly(false);
-              setPreviewItem(item);
-            }}
-            onSelectAnnotate={handleOpenAnnotation}
-            onSelectOcr={(item) => {
-              setIsAnnotatingDirectly(false);
-              setIsOcrDirectly(true);
-              setPreviewItem(item);
-            }}
-            onSelectVerify={handleSelectVerifyItem}
-            onDeleteItem={handleDeleteHistoryItem}
-            onClearAll={handleClearHistory}
-            onOpenStudio={handleOpenStudio}
-            onImportFiles={handleImportFiles}
-            isFullTab={false}
-          />
+          <Suspense fallback={<div className="flex-1 items-center justify-center py-20 text-[var(--ink-muted)]">Loading gallery…</div>}>
+            <HistoryDrawer
+              history={history}
+              onBack={() => {
+                setRecentBatchReport(null);
+                setView('menu');
+              }}
+              recentBatchReport={recentBatchReport}
+              onDismissBatchBanner={dismissBatchReport}
+              onSelectPreview={(item) => {
+                setIsAnnotatingDirectly(false);
+                setIsOcrDirectly(false);
+                setPreviewItem(item);
+              }}
+              onSelectAnnotate={handleOpenAnnotation}
+              onSelectOcr={(item) => {
+                setIsAnnotatingDirectly(false);
+                setIsOcrDirectly(true);
+                setPreviewItem(item);
+              }}
+              onSelectVerify={handleSelectVerifyItem}
+              onDeleteItem={handleDeleteHistoryItem}
+              onClearAll={handleClearHistory}
+              onOpenStudio={handleOpenStudio}
+              onImportFiles={handleImportFiles}
+              isFullTab={false}
+            />
+          </Suspense>
         )}
 
         {view === 'options' && (
-          <OptionsDrawer
-            settings={settings}
-            onBack={() => setView('menu')}
-            onSave={handleSaveSettings}
-            onOpenVerify={() => {
-              setVerifyTarget(null);
-              setShowVerifyModal(true);
-            }}
-          />
+          <Suspense fallback={<div className="flex-1 items-center justify-center py-20 text-[var(--ink-muted)]">Loading engine settings…</div>}>
+            <OptionsDrawer
+              settings={settings}
+              onBack={() => setView('menu')}
+              onSave={handleSaveSettings}
+              onOpenVerify={() => {
+                setVerifyTarget(null);
+                setShowVerifyModal(true);
+              }}
+            />
+          </Suspense>
         )}
 
         {view === 'media' && (
-          <MediaYoinkerModal
-            settings={settings}
-            isFullTab={false}
-            onBack={() => setView('menu')}
-            onUpdateSettings={handleSaveSettings}
-            onSendToStudio={(newItem) => {
-              if (newItem.dataUrl) {
-                saveFullResolutionImage(newItem.id, newItem.dataUrl).catch(() => {});
-              }
-              setHistory((prev) => [indexItem(newItem), ...prev.filter((i) => i.id !== newItem.id)]);
-              setIsAnnotatingDirectly(false);
-              setIsOcrDirectly(false);
-              setPreviewItem(newItem);
-            }}
-          />
+          <Suspense fallback={<div className="flex-1 items-center justify-center py-20 text-[var(--ink-muted)]">Loading page media yoinker…</div>}>
+            <MediaYoinkerModal
+              settings={settings}
+              isFullTab={false}
+              onBack={() => setView('menu')}
+              onUpdateSettings={handleSaveSettings}
+              onSendToStudio={(newItem) => {
+                // AUD-003: sendMediaItemToStudio already routed this capture
+                // through the worker's single-writer history lock.
+                setHistory((prev) => [indexItem(newItem), ...prev.filter((i) => i.id !== newItem.id)]);
+                setIsAnnotatingDirectly(false);
+                setIsOcrDirectly(false);
+                setPreviewItem(newItem);
+              }}
+            />
+          </Suspense>
         )}
       </div>
 
       {showVerifyModal && (
-        <VerifyModal
-          initialDataUrl={verifyTarget?.dataUrl}
-          initialTitle={verifyTarget?.title}
-          onClose={() => setShowVerifyModal(false)}
-        />
+        <Suspense fallback={<div className="p-4 text-[var(--ink-muted)]">Loading Proof Vault…</div>}>
+          <VerifyModal
+            initialDataUrl={verifyTarget?.dataUrl}
+            initialTitle={verifyTarget?.title}
+            onClose={() => setShowVerifyModal(false)}
+          />
+        </Suspense>
       )}
       {previewItem && (
-        <ImagePreviewModal
-          item={previewItem}
-          initialAnnotating={isAnnotatingDirectly}
-          initialOcr={isOcrDirectly}
-          maxSliceHeight={settings.maxSliceHeight}
-          onOpenAnnotate={
-            typeof chrome !== 'undefined' && !!chrome.runtime?.id && previewItem.historySaved !== false
-              ? handleOpenAnnotation
-              : undefined
-          }
-          onClose={() => {
-            setPreviewItem(null);
-            setIsAnnotatingDirectly(false);
-            setIsOcrDirectly(false);
-          }}
-          onSaved={(newItem) => {
+        <Suspense fallback={<div className="p-4 text-[var(--ink-muted)]">Loading preview…</div>}>
+          <ImagePreviewModal
+            item={previewItem}
+            initialAnnotating={isAnnotatingDirectly}
+            initialOcr={isOcrDirectly}
+            maxSliceHeight={settings.maxSliceHeight}
+            onOpenAnnotate={
+              typeof chrome !== 'undefined' && !!chrome.runtime?.id && previewItem.historySaved !== false
+                ? handleOpenAnnotation
+                : undefined
+            }
+            onClose={() => {
+              setPreviewItem(null);
+              setIsAnnotatingDirectly(false);
+              setIsOcrDirectly(false);
+            }}
+            onSaved={(newItem) => {
             setHistory((prev) => [indexItem(newItem), ...prev.filter((i) => i.id !== newItem.id)]);
             setPreviewItem(newItem);
           }}
         />
+      </Suspense>
       )}
     </div>
   );

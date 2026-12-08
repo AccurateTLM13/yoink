@@ -14,7 +14,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import type { HistoryItem } from '../types';
+import type { PreviewableCapture } from '../types';
 import {
   copyImageToClipboard,
   downloadDataUrl,
@@ -29,12 +29,12 @@ import { OcrDrawer } from './OcrDrawer';
 import { VerifyModal } from './VerifyModal';
 
 interface Props {
-  item: HistoryItem | null;
+  item: PreviewableCapture | null;
   onClose: () => void;
-  onSaved?: (newItem: HistoryItem) => void;
+  onSaved?: (newItem: PreviewableCapture) => void;
   initialAnnotating?: boolean;
   initialOcr?: boolean;
-  onOpenAnnotate?: (item: HistoryItem) => void;
+  onOpenAnnotate?: (item: PreviewableCapture) => void;
   maxSliceHeight?: number;
 }
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Globe,
   HardDrive,
@@ -42,6 +42,8 @@ interface StudioShellProps {
   sidebarOpen: boolean;
   inspectorOpen: boolean;
   showInspectorToggle: boolean;
+  sidebarWidth: number;
+  inspectorWidth: number;
   onToggleTheme: () => void;
   onToggleSidebar: (open: boolean) => void;
   onToggleInspector: () => void;
@@ -53,6 +55,8 @@ interface StudioShellProps {
   onToggleProof: () => void;
   onToggleReceiptStamp: () => void;
   onDragStateChange: (dragging: boolean) => void;
+  onResizeSidebar: (width: number) => void;
+  onResizeInspector: (width: number) => void;
   inspectorRail?: React.ReactNode;
   inspectorSheet?: React.ReactNode;
   children: React.ReactNode;
@@ -109,6 +113,8 @@ export const StudioShell: React.FC<StudioShellProps> = ({
   sidebarOpen,
   inspectorOpen,
   showInspectorToggle,
+  sidebarWidth,
+  inspectorWidth,
   onToggleTheme,
   onToggleSidebar,
   onToggleInspector,
@@ -120,12 +126,71 @@ export const StudioShell: React.FC<StudioShellProps> = ({
   onToggleProof,
   onToggleReceiptStamp,
   onDragStateChange,
+  onResizeSidebar,
+  onResizeInspector,
   inspectorRail,
   inspectorSheet,
   children,
 }) => {
   const uploadInputRef = useRef<HTMLInputElement>(null);
   const saveSummary = formatSaveDestinationSummary(settings, folderStatusState);
+
+  // Resizable sidebar / inspector — desktop workbench behavior
+  const [isResizingSidebar, setIsResizingSidebar] = useState(false);
+  const [isResizingInspector, setIsResizingInspector] = useState(false);
+  const sidebarRef = useRef<HTMLDivElement>(null);
+  const inspectorRef = useRef<HTMLDivElement>(null);
+
+  const startSidebarResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    setIsResizingSidebar(true);
+    window.addEventListener('mousemove', onSidebarMouseMove);
+    window.addEventListener('mouseup', onSidebarMouseUp);
+  };
+
+  const onSidebarMouseMove = (e: MouseEvent) => {
+    if (!sidebarRef.current || !isResizingSidebar) return;
+    const rect = sidebarRef.current.getBoundingClientRect();
+    const nextWidth = e.clientX - rect.left;
+    const clamped = Math.max(200, Math.min(360, nextWidth));
+    onResizeSidebar(clamped);
+  };
+
+  const onSidebarMouseUp = () => {
+    setIsResizingSidebar(false);
+    window.removeEventListener('mousemove', onSidebarMouseMove);
+    window.removeEventListener('mouseup', onSidebarMouseUp);
+  };
+
+  const startInspectorResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    setIsResizingInspector(true);
+    window.addEventListener('mousemove', onInspectorMouseMove);
+    window.addEventListener('mouseup', onInspectorMouseUp);
+  };
+
+  const onInspectorMouseMove = (e: MouseEvent) => {
+    if (!inspectorRef.current || !isResizingInspector) return;
+    const rect = inspectorRef.current.getBoundingClientRect();
+    const nextWidth = rect.right - e.clientX;
+    const clamped = Math.max(260, Math.min(420, nextWidth));
+    onResizeInspector(clamped);
+  };
+
+  const onInspectorMouseUp = () => {
+    setIsResizingInspector(false);
+    window.removeEventListener('mousemove', onInspectorMouseMove);
+    window.removeEventListener('mouseup', onInspectorMouseUp);
+  };
+
+  useEffect(() => {
+    if (!sidebarOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onToggleSidebar(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [sidebarOpen, onToggleSidebar]);
 
   useEffect(() => {
     if (!sidebarOpen) return;
@@ -351,12 +416,23 @@ export const StudioShell: React.FC<StudioShellProps> = ({
         }}
       />
 
-      {/* 1440px viewport-filling shell */}
-      <div className="w-full max-w-[1440px] mx-auto min-h-screen flex bg-[var(--canvas)] xl:border-x xl:border-[var(--border)]">
-        {/* Desktop Left Sidebar (240px) */}
-        <aside className="hidden md:block w-[240px] shrink-0 border-r border-[var(--border)] bg-[var(--surface)] sticky top-0 h-screen overflow-hidden">
+      {/* Viewport-filling shell (100% width, desktop workbench) */}
+      <div className="w-full min-h-screen flex bg-[var(--canvas)] xl:border-x xl:border-[var(--border)]">
+        {/* Desktop Left Sidebar (resizable, 220–360px) */}
+        <aside
+          ref={sidebarRef}
+          className="hidden md:block shrink-0 border-r border-[var(--border)] bg-[var(--surface)] sticky top-0 h-screen overflow-hidden"
+          style={{ width: sidebarWidth }}
+        >
           {sidebarContent}
         </aside>
+
+        {/* Sidebar resize handle */}
+        <div
+          className="md:block w-1.5 cursor-ew-resize shrink-0 bg-transparent hover:bg-[var(--ink-muted)]/20 active:bg-[var(--ink-muted)]/40"
+          style={{ width: 4 }}
+          onMouseDown={startSidebarResize}
+        />
 
         {/* Mobile / Narrow (< 768px) Slide-Over Sidebar Drawer */}
         {sidebarOpen && (
@@ -384,7 +460,7 @@ export const StudioShell: React.FC<StudioShellProps> = ({
         {/* Center Fluid Workspace Column */}
         <div className="flex-1 min-w-0 flex flex-col bg-[var(--canvas)]">
           {/* Top Bar */}
-          <header className="h-[56px] sm:h-[64px] px-4 md:px-6 bg-[var(--surface)] border-b border-[var(--border)] flex items-center justify-between gap-3 sticky top-0 z-20 shrink-0">
+          <header className="h-[56px] sm:h-[64px] px-6 md:px-8 bg-[var(--surface)] border-b border-[var(--border)] flex items-center justify-between gap-3 sticky top-0 z-20 shrink-0">
             <div className="flex items-center gap-3 min-w-0">
               <button
                 type="button"
@@ -484,8 +560,21 @@ export const StudioShell: React.FC<StudioShellProps> = ({
           </main>
         </div>
 
-        {/* Desktop Right Inspector Rail (300px, collapsible) */}
-        {inspectorOpen && inspectorRail}
+        {/* Inspector resize handle */}
+        {inspectorOpen && (
+          <div
+            className="lg:block w-1.5 cursor-ew-resize shrink-0 bg-transparent hover:bg-[var(--ink-muted)]/20 active:bg-[var(--ink-muted)]/40"
+            style={{ width: 4 }}
+            onMouseDown={startInspectorResize}
+          />
+        )}
+
+        {/* Desktop Right Inspector Rail (resizable, 260–420px, collapsible) */}
+        {inspectorOpen && (
+          <div ref={inspectorRef} style={{ width: inspectorWidth }}>
+            {inspectorRail}
+          </div>
+        )}
       </div>
 
       {/* Narrow / Phone (< 1024px) Bottom Sheet Inspector */}

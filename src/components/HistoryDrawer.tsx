@@ -17,7 +17,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import type { BatchReport, CaptureMode, HistoryItem } from '../types';
+import type { BatchReport, CaptureMode, HistoryIndexEntry } from '../types';
 import { copyImageToClipboard, downloadDataUrl, getFullResolutionImage } from '../utils/storage';
 import { exportPdf } from '../utils/pdf';
 import {
@@ -31,12 +31,12 @@ import {
 import { CaptureThumbnail } from './studio/CaptureThumbnail';
 
 interface Props {
-  history: HistoryItem[];
+  history: HistoryIndexEntry[];
   onBack: () => void;
-  onSelectPreview: (item: HistoryItem) => void;
-  onSelectAnnotate?: (item: HistoryItem) => void;
-  onSelectOcr?: (item: HistoryItem) => void;
-  onSelectVerify?: (item: HistoryItem) => void;
+  onSelectPreview: (item: HistoryIndexEntry) => void;
+  onSelectAnnotate?: (item: HistoryIndexEntry) => void;
+  onSelectOcr?: (item: HistoryIndexEntry) => void;
+  onSelectVerify?: (item: HistoryIndexEntry) => void;
   onDeleteItem: (id: string) => void | Promise<void>;
   onClearAll: () => void | Promise<void>;
   onOpenStudio?: () => void;
@@ -89,8 +89,10 @@ export const HistoryDrawer: React.FC<Props> = React.memo(function HistoryDrawer(
 
   useEffect(() => setVisibleCount(40), [search, activeFilter]);
 
-  const originalFor = async (item: HistoryItem) => {
-    const src = (await getFullResolutionImage(item.id)) || item.dataUrl;
+  const originalFor = async (item: HistoryIndexEntry) => {
+    // AUD-017: on-demand original for explicit copy/download actions only —
+    // never as a thumbnail fallback in the gallery grid.
+    const src = await getFullResolutionImage(item.id);
     if (!src) {
       setImageError(`Original image unavailable for ${item.title}. Preview thumbnail only.`);
     }
@@ -102,7 +104,7 @@ export const HistoryDrawer: React.FC<Props> = React.memo(function HistoryDrawer(
     [history, search, activeFilter]
   );
 
-  const handleCopy = async (e: React.MouseEvent, item: HistoryItem) => {
+  const handleCopy = async (e: React.MouseEvent, item: HistoryIndexEntry) => {
     e.stopPropagation();
     const imageSrc = await originalFor(item);
     if (!imageSrc) return;
@@ -113,7 +115,7 @@ export const HistoryDrawer: React.FC<Props> = React.memo(function HistoryDrawer(
     }
   };
 
-  const handleDownload = async (e: React.MouseEvent, item: HistoryItem) => {
+  const handleDownload = async (e: React.MouseEvent, item: HistoryIndexEntry) => {
     e.stopPropagation();
     const imageSrc = await originalFor(item);
     if (!imageSrc) return;

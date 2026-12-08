@@ -19,6 +19,7 @@ import {
 import type { ProofVerificationResult } from '../types';
 import {
   getOrCreateProofIdentity,
+  PROOF_STORAGE_KEY,
   verifyImageDataUrl,
   type ProofIdentity,
 } from '../utils/proof';
@@ -50,6 +51,21 @@ export const VerifyModal: React.FC<Props> = ({
     getOrCreateProofIdentity()
       .then(setIdentity)
       .catch(() => {});
+  }, []);
+
+  // AUD-001: refresh the displayed signing key when the background worker
+  // replaces it, without requiring a reload of this view.
+  useEffect(() => {
+    if (typeof chrome === 'undefined' || !chrome.storage?.onChanged?.addListener) return;
+    const listener = (changes: Record<string, any>, area: string) => {
+      if (area !== 'local') return;
+      const change = changes[PROOF_STORAGE_KEY];
+      if (!change) return;
+      const next = change.newValue as ProofIdentity | undefined;
+      setIdentity(next?.keyFingerprint ? next : null);
+    };
+    chrome.storage.onChanged.addListener(listener);
+    return () => chrome.storage.onChanged.removeListener(listener);
   }, []);
 
   const runVerification = useCallback(async (dataUrl: string, label?: string) => {
@@ -239,6 +255,11 @@ export const VerifyModal: React.FC<Props> = ({
                           : 'Original capture'}
                       </span>
                       <span className="px-2 py-1 rounded-[6px] border border-[var(--border)] bg-[var(--canvas)] type-mono text-[var(--ink-muted)]">
+                        {result.hasPixelWatermark
+                          ? 'LSB pixel watermark'
+                          : 'Container proof only'}
+                      </span>
+                      <span className="px-2 py-1 rounded-[6px] border border-[var(--border)] bg-[var(--canvas)] type-mono text-[var(--ink-muted)]">
                         {result.isOwnCapture ? 'This browser key' : 'External browser key'}
                       </span>
                     </div>
@@ -298,7 +319,9 @@ export const VerifyModal: React.FC<Props> = ({
 
               {result.signatureValid && (
                 <p className="type-ui text-[var(--ink-muted)] pt-3 border-t border-[var(--border)]">
-                  Integrity scope: Proof confirms pixels and metadata match this signature since signing. Website content, URL, and creator handle are self-declared.
+                  {result.hasPixelWatermark
+                    ? 'Integrity scope: Proof confirms pixels and metadata match this signature since signing. Website content, URL, and creator handle are self-declared.'
+                    : 'Container-only proof: the signature covers the encoded image, but no invisible pixel watermark was embedded (the image contains transparency or was re-encoded). Website content, URL, and creator handle are self-declared.'}
                 </p>
               )}
             </div>
@@ -406,8 +429,10 @@ export const VerifyModal: React.FC<Props> = ({
                     size={16}
                     strokeWidth={1.5}
                     className={
-                      result.pixelsIntact
+                      result.pixelsIntact && result.hasPixelWatermark
                         ? 'text-[var(--semantic-valid)]'
+                        : result.pixelsIntact
+                        ? 'text-[var(--ink-muted)]'
                         : result.manifest
                         ? 'text-[var(--semantic-error)]'
                         : 'text-[var(--ink-muted)]'
@@ -416,7 +441,9 @@ export const VerifyModal: React.FC<Props> = ({
                 </div>
                 <div className="type-mono text-[var(--ink)]">
                   {result.pixelsIntact
-                    ? 'Intact'
+                    ? result.hasPixelWatermark
+                      ? 'Intact'
+                      : 'Container-only'
                     : result.manifest
                     ? 'Altered'
                     : 'Unverified'}

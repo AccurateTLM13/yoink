@@ -4,9 +4,13 @@ import { readFileSync } from 'node:fs';
 import { createContext, runInContext } from 'node:vm';
 import { webcrypto } from 'node:crypto';
 import { downloadDataUrl } from '../src/utils/storage';
+import { loadExtensionScript } from './vmSources';
 
-const backgroundSource = readFileSync(new URL('../public/background.js', import.meta.url), 'utf8');
-const offscreenSource = readFileSync(new URL('../public/offscreen.js', import.meta.url), 'utf8');
+// background.js and offscreen.js import the shared proof core as ES modules in
+// production; the VM harness concatenates that core in front of the stripped
+// sources so proof functions resolve exactly as in the built extension.
+const backgroundSource = loadExtensionScript('background.js');
+const offscreenSource = loadExtensionScript('offscreen.js');
 
 function event() {
   const listeners = new Set<(...args: any[]) => void>();
@@ -75,13 +79,38 @@ test('worker serializes concurrent history writes and keeps more than forty orig
   assert.equal(data.yoink_full_capture_44, 'data:image/png;base64,44');
 });
 
-test('upgrade migration retains every indexed capture and does not delete unindexed originals', async () => {
+test('upgrade migration reclaims orphaned full-image blobs while retaining every indexed capture (AUD-003)', async () => {
   const items = Array.from({ length: 45 }, (_, index) => ({ id: `old_${index}`, dataUrl: `original_${index}` }));
-  const { api, data } = backgroundHarness({ omnicapture_history: items, yoink_full_orphan: 'recoverable' });
+  const { api, data } = backgroundHarness({
+    omnicapture_history: items,
+    yoink_full_orphan: 'recoverable_no_more',
+    yoink_full_old_0: 'original_0',
+  });
   await api.migrateStorage();
   assert.equal(data.omnicapture_history.length, 45);
+  // Referenced blobs survive migration...
+  assert.equal(data.yoink_full_old_0, 'original_0');
   assert.equal(data.yoink_full_old_44, 'original_44');
-  assert.equal(data.yoink_full_orphan, 'recoverable');
+  // ...and the migrated index stays slim (no dataUrl payload, AUD-017).
+  assert.ok(!('dataUrl' in data.omnicapture_history[0]));
+  // Unreferenced blobs are deleted instead of lingering forever.
+  assert.equal(data.yoink_full_orphan, undefined, 'orphaned yoink_full_* blobs must be reclaimed');
+});
+
+test('history mutations reconcile orphaned yoink_full_* blobs (AUD-003)', async () => {
+  const { api, data } = backgroundHarness({ yoink_full_stale: 'leftover', yoink_full_live: 'current' });
+  // Saving a capture keeps its own blob and reclaims unrelated orphans.
+  await api.saveHistoryItem({ id: 'live', title: 'Live', dataUrl: 'data:image/png;base64,LIVE' });
+  assert.equal(data.yoink_full_live, 'data:image/png;base64,LIVE');
+  assert.equal(data.yoink_full_stale, undefined, 'saving must reconcile pre-existing orphans');
+
+  // Deleting the capture removes its blob; clear() sweeps any leftovers too.
+  await api.mutateHistory('delete', { id: 'live' });
+  assert.equal(data.yoink_full_live, undefined);
+  await api.saveHistoryItem({ id: 'final', title: 'Final', dataUrl: 'data:image/png;base64,F' });
+  await api.mutateHistory('clear', {});
+  assert.ok(!Array.isArray(data.omnicapture_history) || data.omnicapture_history.length === 0);
+  assert.equal(data.yoink_full_final, undefined, 'clear must remove every full-image blob');
 });
 
 test('download confirmation rejects interrupted downloads', async () => {

@@ -16,7 +16,7 @@ import {
 import type { CaptureFormat, CaptureSettings } from '../types';
 import { DEFAULT_SETTINGS, applyOptimalQualityPreset } from '../utils/storage';
 import { formatFilename } from '../utils/capture';
-import { getOrCreateProofIdentity } from '../utils/proof';
+import { getOrCreateProofIdentity, PROOF_STORAGE_KEY } from '../utils/proof';
 import {
   POPUP_CAPTURE_DELAYS,
   SETTINGS_TABS,
@@ -96,6 +96,21 @@ export const OptionsDrawer: React.FC<Props> = React.memo(function OptionsDrawer(
     getOrCreateProofIdentity()
       .then((id) => setKeyFingerprint(id.keyFingerprint))
       .catch(() => {});
+  }, []);
+
+  // AUD-001: keep the displayed fingerprint in sync when the background worker
+  // (the single identity authority) replaces the stored signing key.
+  useEffect(() => {
+    if (typeof chrome === 'undefined' || !chrome.storage?.onChanged?.addListener) return;
+    const listener = (changes: Record<string, any>, area: string) => {
+      if (area !== 'local') return;
+      const change = changes[PROOF_STORAGE_KEY];
+      if (!change) return;
+      const next = change.newValue as { keyFingerprint?: string } | undefined;
+      setKeyFingerprint(next?.keyFingerprint || '');
+    };
+    chrome.storage.onChanged.addListener(listener);
+    return () => chrome.storage.onChanged.removeListener(listener);
   }, []);
 
   useEffect(() => {

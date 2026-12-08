@@ -12,7 +12,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { CaptureSettings, FolderAccessState, HistoryItem } from '../../types';
+import type { CaptureSettings, FolderAccessState, HistoryIndexEntry } from '../../types';
 import {
   buildProvenanceTimeline,
   computeLibrarySummary,
@@ -28,18 +28,18 @@ import { CropReticleFrame } from './CropReticleFrame';
 
 interface CaptureInspectorProps {
   variant: 'rail' | 'sheet';
-  item: HistoryItem | null;
-  history: HistoryItem[];
+  item: HistoryIndexEntry | null;
+  history: HistoryIndexEntry[];
   settings: CaptureSettings;
   folderStatusState: FolderAccessState;
   proofKeyId: string;
   useAccentPrimaryCta: boolean;
   showReticleInPreview: boolean;
   onClose: () => void;
-  onSelectPreview: (item: HistoryItem) => void;
-  onSelectAnnotate: (item: HistoryItem) => void;
-  onSelectOcr: (item: HistoryItem) => void;
-  onSelectVerify: (item: HistoryItem) => void;
+  onSelectPreview: (item: HistoryIndexEntry) => void;
+  onSelectAnnotate: (item: HistoryIndexEntry) => void;
+  onSelectOcr: (item: HistoryIndexEntry) => void;
+  onSelectVerify: (item: HistoryIndexEntry) => void;
   onDeleteItem: (id: string) => void | Promise<void>;
 }
 
@@ -71,7 +71,10 @@ export const CaptureInspector: React.FC<CaptureInspectorProps> = ({
     if (!item) return;
 
     let active = true;
-    if (!item.fileSizeBytes && !item.dataUrl) {
+    // AUD-017: when the capture has no thumbnail, the inspector deliberately
+    // resolves the full image once for its preview pane and actions. Gallery
+    // cards never do this — only this detail view.
+    if (!item.thumbnailUrl || item.thumbnailFailed) {
       getFullResolutionImage(item.id)
         .then((full) => {
           if (active && full) setResolvedFullUrl(full);
@@ -92,8 +95,8 @@ export const CaptureInspector: React.FC<CaptureInspectorProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [variant, item, onClose]);
 
-  const resolveOriginal = async (target: HistoryItem): Promise<string | null> => {
-    const full = resolvedFullUrl || (await getFullResolutionImage(target.id)) || target.dataUrl;
+  const resolveOriginal = async (target: HistoryIndexEntry): Promise<string | null> => {
+    const full = resolvedFullUrl || (await getFullResolutionImage(target.id));
     if (!full) {
       setFeedback('Original image unavailable in local storage.');
       return null;
@@ -180,7 +183,7 @@ export const CaptureInspector: React.FC<CaptureInspectorProps> = ({
   ) : (
     (() => {
       const dims = formatDimensions(item.width, item.height);
-      const sizeLabel = formatFileSize(item.fileSizeBytes, resolvedFullUrl || item.dataUrl);
+      const sizeLabel = formatFileSize(item.fileSizeBytes, resolvedFullUrl);
       const ts = formatTimestamp(item.timestamp);
       const host = safeHostname(item.url);
       const hasWebOrigin = Boolean(item.url && /^https?:\/\//i.test(item.url));
@@ -202,7 +205,6 @@ export const CaptureInspector: React.FC<CaptureInspectorProps> = ({
               item={item}
               selected={showReticleInPreview}
               resolvedFullDataUrl={resolvedFullUrl}
-              onResolvedFullDataUrl={setResolvedFullUrl}
               showProofStamp={true}
             />
 

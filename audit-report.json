@@ -1,0 +1,698 @@
+{
+  "audit_status": "FINDINGS_DETECTED",
+  "repo_fingerprint": "Yoink is a Manifest V3 Chrome capture extension: a React popup/full-tab Studio UI sends runtime messages to a background service worker that drives chrome.tabs.captureVisibleTab, while an offscreen document performs scrolling-stitch, crop, encode, OCR, and ECDSA proof work. Captures are indexed in chrome.storage.local with full images stored separately, and files are written to Downloads, a user-picked File System Access folder, or Save-As.",
+  "lens_status": {
+    "second_order_failure": "HAS_FINDINGS",
+    "cross_boundary_friction": "HAS_FINDINGS",
+    "architectural_ceiling": "HAS_FINDINGS",
+    "purpose_leverage_blindspot": "HAS_FINDINGS"
+  },
+  "findings": [
+    {
+      "id": "AUD-001",
+      "lens": "second_order_failure",
+      "severity": "high",
+      "title": "Proof signing identity can fork between worker, Studio, and popup contexts",
+      "affected_locations": [
+        {
+          "file_path": "src/utils/proof.ts",
+          "symbol": "getOrCreateProofIdentity / cachedIdentity / PROOF_STORAGE_KEY",
+          "role_in_issue": "UI-side identity authority caches per module instance and writes the private JWK to both chrome.storage.local and localStorage."
+        },
+        {
+          "file_path": "public/background.js",
+          "symbol": "getOrCreateProofIdentity / cachedProofIdentity",
+          "role_in_issue": "Worker-side identity authority has a separate cache and its own generate-and-write path for the same key."
+        },
+        {
+          "file_path": "src/App.tsx",
+          "symbol": "loadInitialData -> getOrCreateProofIdentity",
+          "role_in_issue": "Every popup and Studio tab triggers identity initialization concurrently with the worker's first capture."
+        },
+        {
+          "file_path": "public/offscreen.js",
+          "symbol": "encodeCanvas -> proofContext.identity",
+          "role_in_issue": "Consumes whatever identity the worker passed, so signatures may use a different key than the UI displays."
+        }
+      ],
+      "trigger_scenario": "Open the popup or Studio tab concurrently with the first capture after install or profile reset: both contexts read the missing key before either async set lands, generate different P-256 pairs, and race to write yoink_proof_identity. Alternatively chrome.storage.local is cleared or fails while the localStorage copy survives, so the UI resurrects key B while the worker creates key C.",
+      "impact": "Captures are signed with a key that differs from the fingerprint shown in the UI and from the key used later to verify, so genuine captures are reported as external browser keys or fail derivative lineage. The private key also exists in two divergent stores with no invalidation, making proof attribution non-deterministic.",
+      "agent_handoff": {
+        "recommended_fix": "Make the background worker the single identity authority: serialize get-or-create under one storage-backed lock, never generate in UI contexts, migrate then drop the localStorage copy, and broadcast key changes through storage.onChanged so every cache is invalidated.",
+        "blast_radius_files": [
+          "src/utils/proof.ts",
+          "public/background.js",
+          "src/App.tsx",
+          "public/offscreen.js",
+          "src/components/VerifyModal.tsx",
+          "src/components/OptionsDrawer.tsx"
+        ],
+        "verification_criteria": "Run two isolated contexts against one shared storage mock and call getOrCreateProofIdentity concurrently: assert exactly one key exists and both contexts return it. Then replace the stored key and assert UI and worker converge without reload."
+      }
+    },
+    {
+      "id": "AUD-002",
+      "lens": "second_order_failure",
+      "severity": "high",
+      "title": "Segment rotation can strand a stitch job and discard an entire tall-page capture",
+      "affected_locations": [
+        {
+          "file_path": "public/background.js",
+          "symbol": "rotateSegment inside handleChunkCapture",
+          "role_in_issue": "Ends the current offscreen job, saves the segment, pushes it, then starts the next job; a rejection in the middle leaves session.jobId pointing at an ended job."
+        },
+        {
+          "file_path": "public/background.js",
+          "symbol": "handleFinalizeStitching",
+          "role_in_issue": "Calls STITCH_END on session.jobId whenever streamedCount is non-zero, even if that job no longer has a canvas."
+        },
+        {
+          "file_path": "public/offscreen.js",
+          "symbol": "stitchEnd",
+          "role_in_issue": "Deletes the job from the map before validating that a canvas exists, so a failed end cannot be retried."
+        },
+        {
+          "file_path": "public/background.js",
+          "symbol": "runPipeline",
+          "role_in_issue": "Catches the failure and records it, leaving already-saved segments unfinalized and unlabeled."
+        }
+      ],
+      "trigger_scenario": "A chrome.storage.local.set or offscreen message rejects inside rotateSegment after STITCH_END has already ended the current job (quota exhaustion, offscreen document closed, worker restart). The next CAPTURE_VISIBLE_TAB retries STITCH_ADD against the dead job and gets Unknown stitch job; FINALIZE then calls STITCH_END on the same dead job.",
+      "impact": "The encoded segment is dropped or left without Part labeling or download, the whole capture is reported as failed, and no path can resume or finalize the segments that were already captured.",
+      "agent_handoff": {
+        "recommended_fix": "Model segments as explicit committed records: end job, persist segment, push record, atomically create the next job, then advance jobId. Finalize must drain committed segments even when the tail job fails, and STITCH_END/STITCH_ABORT must be idempotent.",
+        "blast_radius_files": [
+          "public/background.js",
+          "public/offscreen.js",
+          "public/content.js",
+          "src/utils/capture.ts"
+        ],
+        "verification_criteria": "Fault-inject a rejection at each await in rotateSegment and at the tail STITCH_END; assert every captured segment still appears in history/downloads and the session is cleaned up exactly once."
+      }
+    },
+    {
+      "id": "AUD-003",
+      "lens": "second_order_failure",
+      "severity": "high",
+      "title": "History index and full-image blobs have two writers and no orphan reclamation",
+      "affected_locations": [
+        {
+          "file_path": "public/background.js",
+          "symbol": "saveHistoryItem / mutateHistory / migrateStorage",
+          "role_in_issue": "Worker serializes index writes and owns the documented migration, but migrateStorage never deletes orphan blobs despite its comment."
+        },
+        {
+          "file_path": "src/utils/storage.ts",
+          "symbol": "addHistoryItem / saveFullResolutionImage / clearStoredHistory",
+          "role_in_issue": "UI code writes full-image keys directly and clears only keys still referenced by the index."
+        },
+        {
+          "file_path": "src/App.tsx",
+          "symbol": "CAPTURE_FINISHED message listener",
+          "role_in_issue": "Unconditionally saves yoink_full_{id} from the event, even when the item was deleted or historySaved is false."
+        },
+        {
+          "file_path": "tests/workflow.test.ts",
+          "symbol": "upgrade migration retains every indexed capture and does not delete unindexed originals",
+          "role_in_issue": "The test locks in the orphan-retention behavior, confirming there is no reclamation contract."
+        }
+      ],
+      "trigger_scenario": "A delayed CAPTURE_FINISHED arrives after the user deleted the capture, or the worker's history write fails while the UI still saves the image. Later, migrateStorage runs on update and keeps every yoink_full_* key that is not in the index, and clearStoredHistory removes only indexed ids.",
+      "impact": "chrome.storage.local grows without bound with unreferenced multi-megabyte images, deleted captures remain recoverable (a privacy regression), and index/blob drift continues until quota failures break new captures.",
+      "agent_handoff": {
+        "recommended_fix": "Give the worker sole ownership of both namespaces and forbid direct UI storage writes. Add reference-counted reconciliation that diffs index ids against yoink_full_* keys and deletes orphans at startup and after every mutation; make migrateStorage actually remove them.",
+        "blast_radius_files": [
+          "public/background.js",
+          "src/utils/storage.ts",
+          "src/App.tsx",
+          "tests/workflow.test.ts",
+          "tests/utils.test.ts"
+        ],
+        "verification_criteria": "Seed storage with indexed items plus orphan blobs, run migration, and assert orphans are gone while referenced blobs remain. Delete an item while a delayed CAPTURE_FINISHED arrives and assert no key is resurrected."
+      }
+    },
+    {
+      "id": "AUD-004",
+      "lens": "second_order_failure",
+      "severity": "high",
+      "title": "Masked pixel hash ignores alpha, so transparency tampering passes as intact",
+      "affected_locations": [
+        {
+          "file_path": "src/utils/proof.ts",
+          "symbol": "computeMaskedPixelHash / verifyImageBufferAndPixels",
+          "role_in_issue": "Normalizes every alpha byte to 255 before hashing and selects pixelsIntact from that hash when no signed bitstream is available."
+        },
+        {
+          "file_path": "public/offscreen.js",
+          "symbol": "signAndWatermarkOffscreenCanvas",
+          "role_in_issue": "Signs with the same alpha-blind hash, so signer and verifier agree on the omission."
+        },
+        {
+          "file_path": "src/components/VerifyModal.tsx",
+          "symbol": "Pixel integrity check display",
+          "role_in_issue": "Presents the resulting Intact verdict without distinguishing alpha coverage or which proof layer was used."
+        }
+      ],
+      "trigger_scenario": "A signed opaque capture is stripped of container metadata (clipboard or lossless re-encode that preserves RGB LSBs) and a region's alpha is set to 0 or partially transparent. extractLsbWatermark still reads the RGB carrier, but both the signing and verification hashes mask alpha to 255, so ph matches and the verdict is authentic with pixels intact.",
+      "impact": "The proof system reports a tampered image as unaltered. For any image containing a transparent pixel the LSB layer is skipped entirely, yet the UI still presents proof as present, overstating integrity.",
+      "agent_handoff": {
+        "recommended_fix": "Include alpha in the pixel digest, or add a separately signed alpha digest, and report the actual proof layers. If the LSB watermark was not embedded, the verdict must say container-only rather than implying full integrity.",
+        "blast_radius_files": [
+          "src/utils/proof.ts",
+          "public/offscreen.js",
+          "src/components/VerifyModal.tsx",
+          "src/utils/annotation.ts"
+        ],
+        "verification_criteria": "An alpha-only tamper fixture must verify false, and a transparent capture must report hasPixelWatermark false with a container-only verdict."
+      }
+    },
+    {
+      "id": "AUD-005",
+      "lens": "second_order_failure",
+      "severity": "medium",
+      "title": "Fixed 4096-pixel LSB carrier silently drops the watermark as manifests grow",
+      "affected_locations": [
+        {
+          "file_path": "src/utils/proof.ts",
+          "symbol": "WATERMARK_CARRIER_PIXELS / embedLsbWatermark",
+          "role_in_issue": "Capacity is a constant 4096 pixels times three bits regardless of image size, and failure is a silent false return."
+        },
+        {
+          "file_path": "public/offscreen.js",
+          "symbol": "signAndWatermarkOffscreenCanvas carrier logic",
+          "role_in_issue": "Repeats the same fixed carrier and returns the manifest even when no LSB bits were embedded."
+        },
+        {
+          "file_path": "src/types.ts",
+          "symbol": "YoinkProofManifest parent/kind fields",
+          "role_in_issue": "Derivative lineage and URL/title/author fields directly consume the fixed payload budget."
+        },
+        {
+          "file_path": "src/utils/annotation.ts",
+          "symbol": "createAnnotatedComposite parentRef",
+          "role_in_issue": "Annotated derivatives are the manifests most likely to exceed the carrier."
+        }
+      ],
+      "trigger_scenario": "Sign an annotated derivative with a long title, URL, author, and parent {kid,sig,ph,ts,u}, or sign a small imported icon: requiredPixels exceeds the available carrier (about 1.5 KB payload), embedLsbWatermark returns false, and the container path still returns proofSigned true.",
+      "impact": "Metadata-stripped copies of derivatives or small assets lose every verifiable proof layer with no warning, and the resilience claim quietly depends on short metadata despite capacity not scaling with image size.",
+      "agent_handoff": {
+        "recommended_fix": "Scale carrier pixels with image area, compress the payload, and return an explicit layer result. The UI and proofSigned flag must reflect whether the LSB layer actually exists.",
+        "blast_radius_files": [
+          "src/utils/proof.ts",
+          "public/offscreen.js",
+          "src/types.ts",
+          "src/utils/annotation.ts",
+          "src/components/VerifyModal.tsx"
+        ],
+        "verification_criteria": "Property-test manifest sizes against carrier capacity for original, derivative, and imported kinds; assert proofSigned reflects actual embedded layers and that a stripped derivative remains verifiable when capacity is sufficient."
+      }
+    },
+    {
+      "id": "AUD-006",
+      "lens": "architectural_ceiling",
+      "severity": "medium",
+      "title": "Verification and annotation use one full-size canvas while export paths slice tall images",
+      "affected_locations": [
+        {
+          "file_path": "src/utils/proof.ts",
+          "symbol": "verifyImageDataUrl",
+          "role_in_issue": "Allocates a canvas of naturalWidth by naturalHeight and calls getImageData over the whole image with no banding."
+        },
+        {
+          "file_path": "src/utils/pdf.ts",
+          "symbol": "computePageSlices",
+          "role_in_issue": "Demonstrates the repo already knows tall images must be sliced for canvas work."
+        },
+        {
+          "file_path": "src/utils/slicer.ts",
+          "symbol": "computeImageSlices",
+          "role_in_issue": "Second slicing implementation used for export, but not for verification or annotation."
+        },
+        {
+          "file_path": "src/utils/upload.ts",
+          "symbol": "MAX_UPLOAD_BYTES",
+          "role_in_issue": "Caps file size only, so arbitrarily tall images are accepted into the gallery."
+        }
+      ],
+      "trigger_scenario": "Import a 25 MB tall PNG (allowed by the size-only upload cap) or verify a very large media item. verifyImageDataUrl creates one canvas at full natural dimensions and reads all pixels; annotation does the same through baseCanvas.",
+      "impact": "Tall images that the app explicitly supports exporting can fail or exhaust memory during the flagship Proof verification and annotation paths, producing an opaque browser error instead of a verdict.",
+      "agent_handoff": {
+        "recommended_fix": "Verify in horizontal bands using createImageBitmap and OffscreenCanvas, accumulating the masked hash incrementally, and cap or pre-slice inputs before canvas allocation.",
+        "blast_radius_files": [
+          "src/utils/proof.ts",
+          "src/utils/pdf.ts",
+          "src/utils/slicer.ts",
+          "src/utils/upload.ts",
+          "src/components/VerifyModal.tsx",
+          "src/components/AnnotationEditor.tsx"
+        ],
+        "verification_criteria": "A synthetic image above the canvas height limit verifies successfully in banded mode, and a one-pixel tamper in any band is detected."
+      }
+    },
+    {
+      "id": "AUD-007",
+      "lens": "cross_boundary_friction",
+      "severity": "high",
+      "title": "Proof engine is duplicated across UI, worker, and offscreen with divergent canonicalization",
+      "affected_locations": [
+        {
+          "file_path": "src/utils/proof.ts",
+          "symbol": "canonicalManifestString",
+          "role_in_issue": "Includes kind and parent fields in the signed payload for derivatives and imports."
+        },
+        {
+          "file_path": "public/offscreen.js",
+          "symbol": "canonicalManifestStringOffscreen / signContainerManifestOffscreen",
+          "role_in_issue": "Never includes kind or parent, and constructs the unsigned manifest without them."
+        },
+        {
+          "file_path": "public/background.js",
+          "symbol": "getOrCreateProofIdentity",
+          "role_in_issue": "Derives the key fingerprint inline instead of using the shared deriveKeyFingerprint."
+        }
+      ],
+      "trigger_scenario": "A manifest carrying kind or parent is signed in one context and verified in another: proof.ts signs those fields, offscreen drops them. The same divergence occurs whenever a field is added to one canonicalizer, fingerprint derivation changes in one place, or the PNG/XMP/CRC code is fixed in only one copy.",
+      "impact": "Cross-context signatures silently stop verifying, proof version 1 is effectively frozen, and three copies of crypto, XMP, PNG-chunk, and CRC code must stay byte-identical forever.",
+      "agent_handoff": {
+        "recommended_fix": "Extract one shared proof core (canonicalization, fingerprint, hashing, container injection) consumed by UI, worker, and offscreen, or route all signing and verification through offscreen with a single implementation. Add golden cross-context vectors.",
+        "blast_radius_files": [
+          "src/utils/proof.ts",
+          "public/offscreen.js",
+          "public/background.js",
+          "src/utils/annotation.ts",
+          "src/utils/slicer.ts",
+          "src/components/VerifyModal.tsx"
+        ],
+        "verification_criteria": "Golden manifests for original, derivative, and imported kinds signed in each context verify in the other contexts, and canonical bytes are asserted equal."
+      }
+    },
+    {
+      "id": "AUD-008",
+      "lens": "cross_boundary_friction",
+      "severity": "medium",
+      "title": "Page-media extraction exists twice with parallel rules and an untestable injection contract",
+      "affected_locations": [
+        {
+          "file_path": "public/background.js",
+          "symbol": "extractAllPageMediaInTab / resolveUrlWithBase / pickBestSrcsetWithBase / inferFmt / deriveName",
+          "role_in_issue": "Runs inside the page via chrome.scripting and owns one copy of every extraction rule."
+        },
+        {
+          "file_path": "src/utils/mediaExtractor.ts",
+          "symbol": "resolveMediaUrl / pickHighestResSrcset / inferImageFormat / deriveMediaName / filterAndSortMedia",
+          "role_in_issue": "Maintains a second copy of the same rules for UI filtering, formatting, and tests."
+        },
+        {
+          "file_path": "tests/mediaExtractor.test.ts",
+          "symbol": "vm.runInContext(BG_CODE)",
+          "role_in_issue": "Evaluates the entire background scope, so it cannot detect the injected function closing over worker-only symbols."
+        }
+      ],
+      "trigger_scenario": "A srcset, format, or naming rule is fixed in one implementation while the other keeps the old behavior. Or the injected function is refactored to call a worker-scope helper: tests still pass because the VM has the whole background scope, but chrome.scripting serializes only the function and it throws ReferenceError in the page.",
+      "impact": "Extraction, filtering, display, and download extensions disagree over formats, names, and URLs, and the harness cannot detect closure leaks in code that runs in arbitrary pages.",
+      "agent_handoff": {
+        "recommended_fix": "Move pure extraction rules into one shared module used by the TS UI and inlined into the injected function, then add a test that executes only the serialized function source in a bare context with page globals.",
+        "blast_radius_files": [
+          "public/background.js",
+          "src/utils/mediaExtractor.ts",
+          "src/components/MediaYoinkerModal.tsx",
+          "tests/mediaExtractor.test.ts",
+          "src/types.ts"
+        ],
+        "verification_criteria": "Both implementations return identical items for a fixture corpus, and the serialized-function test fails if the function references any background-scope symbol."
+      }
+    },
+    {
+      "id": "AUD-009",
+      "lens": "cross_boundary_friction",
+      "severity": "medium",
+      "title": "Save-to-folder logic and folder status state are implemented independently in UI and offscreen",
+      "affected_locations": [
+        {
+          "file_path": "src/utils/saveDestination.ts",
+          "symbol": "FS_DB_NAME / openHandleDb / sanitizeOutputFilename / uniquifyFilenameInDirectory / syncFolderStatusToStorage",
+          "role_in_issue": "UI-side folder service opens the handle database at version 1, sanitizes and uniquifies names, and writes status."
+        },
+        {
+          "file_path": "public/offscreen.js",
+          "symbol": "openFsHandleDbOffscreen / sanitizeOutputFilenameOffscreen / uniquifyFilenameOffscreen / saveToFolderTask",
+          "role_in_issue": "Offscreen-side reimplementation of the same database, naming rules, permission check, and writes."
+        },
+        {
+          "file_path": "public/background.js",
+          "symbol": "downloadSafe folder branch",
+          "role_in_issue": "Third writer of FOLDER_STATUS_KEY with last-write-wins semantics."
+        },
+        {
+          "file_path": "src/components/SaveDestinationControl.tsx",
+          "symbol": "refreshStatus / storage.onChanged subscription",
+          "role_in_issue": "Consumes a status that three contexts can overwrite asynchronously."
+        }
+      ],
+      "trigger_scenario": "One side changes the IndexedDB version, filename sanitization, or uniquification, or two saves race from the UI and offscreen against the same directory handle, or permission is queried in offscreen where requestPermission cannot prompt.",
+      "impact": "The picker reports a connected folder while writes fail or produce duplicate names, a database version bump in one context makes the other's open(1) fail, and status flaps between last-write-wins writers.",
+      "agent_handoff": {
+        "recommended_fix": "Create one folder-service module used by both contexts, with a single status authority and explicit permission handoff. Version the handle database centrally and serialize writes per directory.",
+        "blast_radius_files": [
+          "src/utils/saveDestination.ts",
+          "public/offscreen.js",
+          "public/background.js",
+          "src/components/SaveDestinationControl.tsx",
+          "src/App.tsx"
+        ],
+        "verification_criteria": "Concurrent saves from both contexts never collide on a filename, status converges after each operation, and opening the database after a version bump succeeds in both contexts."
+      }
+    },
+    {
+      "id": "AUD-010",
+      "lens": "cross_boundary_friction",
+      "severity": "medium",
+      "title": "Settings schema is duplicated across two storage backends and written without ordering",
+      "affected_locations": [
+        {
+          "file_path": "src/utils/storage.ts",
+          "symbol": "DEFAULT_SETTINGS / getStoredSettings / saveStoredSettings",
+          "role_in_issue": "Defines defaults and merges localStorage over chrome.storage, writing both without serialization."
+        },
+        {
+          "file_path": "public/background.js",
+          "symbol": "DEFAULT_SETTINGS / sanitizeSettings / getSettings",
+          "role_in_issue": "Maintains a second schema and lets a full override object from a stale UI win over stored values."
+        },
+        {
+          "file_path": "src/components/OptionsDrawer.tsx",
+          "symbol": "updateForm",
+          "role_in_issue": "Calls onSave on every keystroke and slider movement."
+        },
+        {
+          "file_path": "src/components/studio/StudioShell.tsx",
+          "symbol": "Creator handle input onChange",
+          "role_in_issue": "Persists the entire settings object on each character typed."
+        },
+        {
+          "file_path": "src/App.tsx",
+          "symbol": "handleSaveSettings / storage.onChanged merge",
+          "role_in_issue": "Async writes are not ordered and the change listener merges partial state back into React state."
+        }
+      ],
+      "trigger_scenario": "Type in the creator handle or drag a slider: every keystroke awaits chrome.storage.local.set and also writes localStorage without a queue, so an earlier write can resolve after a later one and win. Background then merges a full settings object from a stale UI over newer stored values.",
+      "impact": "Settings silently revert or apply inconsistently between popup, Studio, and worker, so capture behavior (format, destination, proof) can differ from what the UI shows. Adding one setting requires editing three defaults and several merge points.",
+      "agent_handoff": {
+        "recommended_fix": "Define one shared settings schema, send partial patches to a worker-owned serialized writer, debounce UI writes, treat storage.onChanged as the only source of truth, and remove the localStorage mirror or restrict it to migration.",
+        "blast_radius_files": [
+          "src/utils/storage.ts",
+          "public/background.js",
+          "src/components/OptionsDrawer.tsx",
+          "src/components/studio/StudioShell.tsx",
+          "src/App.tsx",
+          "src/components/QuickMenu.tsx"
+        ],
+        "verification_criteria": "A delayed-storage test issues write A then B and the final state must be B. A schema test asserts every default key and value matches across modules."
+      }
+    },
+    {
+      "id": "AUD-011",
+      "lens": "architectural_ceiling",
+      "severity": "high",
+      "title": "Monolithic history index is rewritten and rebroadcast on every capture mutation",
+      "affected_locations": [
+        {
+          "file_path": "src/utils/storage.ts",
+          "symbol": "HISTORY_KEY / addHistoryItem / updateStoredHistoryItem",
+          "role_in_issue": "Keeps every item in one array under one key and rewrites it for each mutation."
+        },
+        {
+          "file_path": "public/background.js",
+          "symbol": "saveHistoryItem",
+          "role_in_issue": "Worker also reads and rewrites the whole array under its history lock."
+        },
+        {
+          "file_path": "src/App.tsx",
+          "symbol": "chrome.storage.onChanged listener",
+          "role_in_issue": "Receives the complete new history array in every open UI context on every write."
+        },
+        {
+          "file_path": "src/types.ts",
+          "symbol": "HistoryItem thumbnailUrl / ocrText",
+          "role_in_issue": "The monolith carries per-item thumbnails and unbounded OCR text."
+        }
+      ],
+      "trigger_scenario": "The gallery reaches hundreds of items, or one item has long OCR text: every add, update, or delete serializes the entire array, and every UI context is handed the complete newValue through onChanged.",
+      "impact": "There is O(n) write amplification and memory spikes in the worker and every open Studio tab, plus message-size pressure and slow previews. The practical library size is capped far below what unlimitedStorage would allow.",
+      "agent_handoff": {
+        "recommended_fix": "Normalize storage into a small index (id, timestamp, mode, proof flags) plus per-item records, keep thumbnails and OCR in separate keys or IndexedDB, page the reads, and emit change events with ids instead of full arrays.",
+        "blast_radius_files": [
+          "src/utils/storage.ts",
+          "public/background.js",
+          "src/App.tsx",
+          "src/types.ts",
+          "src/components/studio/StudioGalleryView.tsx",
+          "src/components/HistoryDrawer.tsx"
+        ],
+        "verification_criteria": "Benchmark a 1000-item mutation before and after, assert the onChanged payload is bounded, and confirm the gallery still renders every item."
+      }
+    },
+    {
+      "id": "AUD-012",
+      "lens": "architectural_ceiling",
+      "severity": "high",
+      "title": "Long batch and scroll jobs live only in worker memory inside single MV3 events",
+      "affected_locations": [
+        {
+          "file_path": "public/background.js",
+          "symbol": "scrollSessions / activeJobs / captureQueue / historyQueue",
+          "role_in_issue": "All job, tab, zoom, and queue state is volatile module state with no persistence."
+        },
+        {
+          "file_path": "public/background.js",
+          "symbol": "handleCaptureUrlList / handleCaptureMultiSize",
+          "role_in_issue": "Long loops create windows and capture sequentially inside one runtime.onMessage event."
+        },
+        {
+          "file_path": "public/background.js",
+          "symbol": "onMessage returns true for the whole job",
+          "role_in_issue": "The response is held open for the entire batch, tying completion to one event lifetime."
+        },
+        {
+          "file_path": "src/utils/capture.ts",
+          "symbol": "captureUrlList / captureMultiSize promise bridge",
+          "role_in_issue": "The UI promise has no resume path and rejects when the worker port closes."
+        }
+      ],
+      "trigger_scenario": "Run a 100-URL batch or a very long page capture. Chrome caps a single extension event at about five minutes and can terminate the service worker afterward. Window handles, scrollSessions, original zoom, and queue position exist only in memory, so a restart mid-job loses them and the finally blocks never run.",
+      "impact": "Batch windows can be left open, results and segments are lost, and the UI rejects with a port error. There is no resume, cleanup, or idempotent recovery after worker suspension.",
+      "agent_handoff": {
+        "recommended_fix": "Persist a job record (queue, current index, window ids, session metadata) in storage, advance it from chrome.alarms events, and make every handler idempotent and resumable. Track created windows by id and clean them on startup.",
+        "blast_radius_files": [
+          "public/background.js",
+          "src/utils/capture.ts",
+          "public/content.js",
+          "public/offscreen.js",
+          "public/manifest.json"
+        ],
+        "verification_criteria": "Simulate a worker restart (fresh VM context with the same storage) mid-batch: the job resumes and every created window is tracked and closed."
+      }
+    },
+    {
+      "id": "AUD-013",
+      "lens": "architectural_ceiling",
+      "severity": "medium",
+      "title": "External-media fetch guard is incomplete and bypassed by the offscreen save path",
+      "affected_locations": [
+        {
+          "file_path": "src/utils/saveDestination.ts",
+          "symbol": "validateExternalMediaUrl / urlToBlob",
+          "role_in_issue": "String-matches a short denylist, does not resolve DNS or check redirects, and allows private ranges such as 10/8 and 127.0.0.2."
+        },
+        {
+          "file_path": "public/offscreen.js",
+          "symbol": "saveToFolderTask fetch(url)",
+          "role_in_issue": "Fetches whatever URL the caller sent with no validation at all."
+        },
+        {
+          "file_path": "public/background.js",
+          "symbol": "downloadSafe folder branch",
+          "role_in_issue": "Passes URLs into the offscreen SAVE_TO_FOLDER handler, bypassing the UI validator."
+        },
+        {
+          "file_path": "public/manifest.json",
+          "symbol": "optional_host_permissions",
+          "role_in_issue": "Optional all-urls access widens what a successful fetch can reach."
+        }
+      ],
+      "trigger_scenario": "Download media from a page whose asset URL is http://127.0.0.2, an IPv6-mapped loopback, a private hostname, or an allowed URL that redirects to a metadata endpoint. Alternatively an extension page sends SAVE_TO_FOLDER an arbitrary URL. The validator only matches a few literal hostnames and the offscreen path validates nothing.",
+      "impact": "A privileged extension fetch can reach intranet or metadata services and write the responses to disk, while the guard's comment gives false assurance as the extension gains all-urls access.",
+      "agent_handoff": {
+        "recommended_fix": "Enforce one fetch primitive that parses and resolves the host, rejects all private, link-local, and loopback ranges after redirects, restricts schemes, and is used by offscreen too. Never accept raw URLs in the offscreen SAVE_TO_FOLDER API.",
+        "blast_radius_files": [
+          "src/utils/saveDestination.ts",
+          "public/offscreen.js",
+          "public/background.js",
+          "public/manifest.json",
+          "src/components/MediaYoinkerModal.tsx"
+        ],
+        "verification_criteria": "An SSRF corpus (IPv6-mapped loopback, 127.0.0.2, private ranges, redirect to 169.254.169.254) is rejected identically by the UI and offscreen paths."
+      }
+    },
+    {
+      "id": "AUD-014",
+      "lens": "architectural_ceiling",
+      "severity": "medium",
+      "title": "The most privileged JS modules are outside static checking in CI",
+      "affected_locations": [
+        {
+          "file_path": "tsconfig.json",
+          "symbol": "allowJs without checkJs",
+          "role_in_issue": "TypeScript includes JS files but never checks them."
+        },
+        {
+          "file_path": "package.json",
+          "symbol": "lint script (tsc --noEmit)",
+          "role_in_issue": "The only lint step ignores the JS modules."
+        },
+        {
+          "file_path": ".jshintrc",
+          "symbol": "esversion / expr / asi",
+          "role_in_issue": "A JS lint configuration exists but no script or CI job runs it."
+        },
+        {
+          "file_path": ".github/workflows/ci.yml",
+          "symbol": "TypeScript lint check",
+          "role_in_issue": "CI enforces only the TS check, so JS contract drift passes."
+        }
+      ],
+      "trigger_scenario": "Change background.js, offscreen.js, or content.js: tsc ignores JS because checkJs is absent, jshint is configured but never invoked, and the VM-based tests mock most extension APIs.",
+      "impact": "Message shapes, session fields, and cross-context contracts in roughly 4000 lines of stateful privileged code can drift without any type or lint failure; regressions surface only at runtime.",
+      "agent_handoff": {
+        "recommended_fix": "Enable checkJs with JSDoc types or migrate the worker and offscreen cores to TypeScript, wire jshint or eslint for the remaining JS, and type the runtime message protocol shared by content, worker, and offscreen.",
+        "blast_radius_files": [
+          "tsconfig.json",
+          "package.json",
+          ".jshintrc",
+          ".github/workflows/ci.yml",
+          "public/background.js",
+          "public/offscreen.js",
+          "public/content.js"
+        ],
+        "verification_criteria": "A deliberate wrong field type or unknown session property in background.js must fail CI."
+      }
+    },
+    {
+      "id": "AUD-015",
+      "lens": "purpose_leverage_blindspot",
+      "severity": "medium",
+      "title": "Stitching trusts CSS offsets with no overlap reconciliation, so layout shifts corrupt silently",
+      "affected_locations": [
+        {
+          "file_path": "public/content.js",
+          "symbol": "startScrollCapture",
+          "role_in_issue": "Reports yOffset as the pre-capture scroll position, hides body overflow, and only compares total heights when detecting change."
+        },
+        {
+          "file_path": "public/background.js",
+          "symbol": "handleChunkCapture",
+          "role_in_issue": "Streams each chunk with that offset and never checks visual continuity."
+        },
+        {
+          "file_path": "public/offscreen.js",
+          "symbol": "stitchAdd",
+          "role_in_issue": "Draws each chunk at round(relativeCssY * scale) with no cross-correlation between neighboring chunks."
+        }
+      ],
+      "trigger_scenario": "Lazy content above the viewport expands after earlier chunks were captured, a page animates its scroll position, or a fractional scale such as 1.25 DPR rounds each chunk independently. Total height may stay the same or grow, so the existing guard does not notice an upward shift.",
+      "impact": "The product's primary output can contain duplicated or missing bands and one-pixel seams with no warning. The only detection is total-height growth, which misses upward shifts and fractional rounding.",
+      "agent_handoff": {
+        "recommended_fix": "Capture overlapping bands, align consecutive chunks by correlation or feature matching, accumulate integer offsets, and flag low-confidence seams. Record post-paint scroll deltas per chunk instead of trusting the requested offset.",
+        "blast_radius_files": [
+          "public/content.js",
+          "public/background.js",
+          "public/offscreen.js",
+          "src/utils/capture.ts"
+        ],
+        "verification_criteria": "A fixture page that inserts content above the viewport mid-scroll must stitch without duplication, and a seam-confidence test must flag ambiguous matches."
+      }
+    },
+    {
+      "id": "AUD-016",
+      "lens": "purpose_leverage_blindspot",
+      "severity": "medium",
+      "title": "Proof trust is self-attested: the manifest carries its own signer key with no pinning or history",
+      "affected_locations": [
+        {
+          "file_path": "src/utils/proof.ts",
+          "symbol": "verifyProofManifestSignature",
+          "role_in_issue": "Imports the public key embedded in the manifest, so any self-generated key verifies."
+        },
+        {
+          "file_path": "src/components/VerifyModal.tsx",
+          "symbol": "isOwnCapture verdict chips",
+          "role_in_issue": "Shows verified with a separate This browser key or External browser key chip but the same authentic treatment."
+        },
+        {
+          "file_path": "public/background.js",
+          "symbol": "getOrCreateProofIdentity",
+          "role_in_issue": "Creates a fresh identity whenever storage is missing, with no continuity registry."
+        },
+        {
+          "file_path": "src/App.tsx",
+          "symbol": "proofKeyId state",
+          "role_in_issue": "Displays only the current key, with no record of prior keys or revoked keys."
+        }
+      ],
+      "trigger_scenario": "Anyone generates a P-256 key, signs an arbitrary screenshot with src=screenCapture, any author, and any URL, and embeds the manifest. A verifier holding a different local key still sees Verified with the external-key chip, in the same visual treatment as a genuine capture.",
+      "impact": "Proof cannot support attribution or dispute resolution: a forged signer looks verified, key rotation or loss makes every old capture external, and there is no revocation or continuity. The capability falls short of what the provenance UI implies.",
+      "agent_handoff": {
+        "recommended_fix": "Add a persistent key registry with trust-on-first-use pinning per device, key rotation history, and a distinct unrecognized-signer verdict. Consider platform-backed keys or attestation for origin claims.",
+        "blast_radius_files": [
+          "src/utils/proof.ts",
+          "src/components/VerifyModal.tsx",
+          "public/background.js",
+          "src/App.tsx",
+          "src/types.ts"
+        ],
+        "verification_criteria": "An image signed by an unknown key must not render as authentic-origin, while a capture signed before rotation must still resolve as own or known through key history."
+      }
+    },
+    {
+      "id": "AUD-017",
+      "lens": "second_order_failure",
+      "severity": "medium",
+      "title": "HistoryItem.dataUrl doubles as index field and image carrier, bloating the index",
+      "affected_locations": [
+        {
+          "file_path": "src/types.ts",
+          "symbol": "HistoryItem.dataUrl / thumbnailUrl",
+          "role_in_issue": "One type represents both the slim persisted index entry and the transient full-image payload."
+        },
+        {
+          "file_path": "src/utils/storage.ts",
+          "symbol": "createThumbnail / addHistoryItem effectiveThumb",
+          "role_in_issue": "On thumbnail failure createThumbnail resolves the original dataUrl and addHistoryItem stores it as thumbnailUrl."
+        },
+        {
+          "file_path": "public/background.js",
+          "symbol": "generateThumbnail / finishCapture",
+          "role_in_issue": "Returns an empty thumbnail on failure, leaving gallery cards to lazily fetch multi-megabyte originals."
+        },
+        {
+          "file_path": "src/components/studio/CaptureThumbnail.tsx",
+          "symbol": "initial src resolution / onError fallback",
+          "role_in_issue": "Cannot distinguish a real thumbnail from a full image stored in the thumbnail field."
+        }
+      ],
+      "trigger_scenario": "Thumbnail generation fails due to a canvas or bitmap error or extreme dimensions. The UI path falls back to the original dataUrl in the index, while the worker path stores no thumbnail, so gallery cards pull full-resolution images from storage.",
+      "impact": "The separated-storage design is silently defeated: the index can hold full images, every history write copies them, and storage or message limits are reached. Previews also misrepresent a full image as a thumbnail.",
+      "agent_handoff": {
+        "recommended_fix": "Split HistoryIndexEntry from CaptureAsset, never fall back to the full dataUrl for a thumbnail, generate thumbnails in offscreen with an explicit failure state, and render a missing-thumb placeholder.",
+        "blast_radius_files": [
+          "src/types.ts",
+          "src/utils/storage.ts",
+          "public/background.js",
+          "src/components/studio/CaptureThumbnail.tsx",
+          "src/App.tsx"
+        ],
+        "verification_criteria": "Force thumbnail failure and assert index bytes stay bounded while the UI shows a missing-thumb state, and assert no dataUrl appears in the index."
+      }
+    }
+  ]
+}

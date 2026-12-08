@@ -2,7 +2,8 @@ import type {
   CaptureMode,
   CaptureSettings,
   FolderAccessState,
-  HistoryItem,
+  HistoryIndexEntry,
+  PreviewableCapture,
   ProofVerificationResult,
   ResolutionConfig,
   SaveLocationMode,
@@ -87,17 +88,17 @@ export function formatDimensions(width?: number, height?: number): string | null
   return `${Math.round(width)}×${Math.round(height)}`;
 }
 
-export function formatCaptureReadout(item: HistoryItem, resolvedFullDataUrl?: string | null): string {
+export function formatCaptureReadout(item: HistoryIndexEntry, resolvedFullDataUrl?: string | null): string {
   const parts: string[] = [];
   const dims = formatDimensions(item.width, item.height);
   if (dims) parts.push(dims);
   parts.push((item.format || 'png').toUpperCase());
-  const size = formatFileSize(item.fileSizeBytes, resolvedFullDataUrl || item.dataUrl);
+  const size = formatFileSize(item.fileSizeBytes, resolvedFullDataUrl);
   if (size) parts.push(size);
   return parts.join(' · ');
 }
 
-export function formatProofStamp(item: HistoryItem): string | null {
+export function formatProofStamp(item: HistoryIndexEntry): string | null {
   return item.proofSigned ? 'ECDSA · VERIFIED' : null;
 }
 
@@ -144,7 +145,7 @@ export function formatTimestamp(ts: number, now: number = Date.now()): { short: 
   };
 }
 
-export function computeLibrarySummary(history: HistoryItem[]): LibrarySummary {
+export function computeLibrarySummary(history: PreviewableCapture[]): LibrarySummary {
   const modeCounts: Partial<Record<CaptureMode, number>> = {};
   let signedCount = 0;
   let totalBytes = 0;
@@ -153,6 +154,8 @@ export function computeLibrarySummary(history: HistoryItem[]): LibrarySummary {
   for (const item of history) {
     modeCounts[item.mode] = (modeCounts[item.mode] || 0) + 1;
     if (item.proofSigned) signedCount += 1;
+    // Size preference: the recorded index size, then an estimate from a
+    // transient in-memory payload (never persisted in the index, AUD-017).
     const itemBytes = item.fileSizeBytes ?? estimateBase64Bytes(item.dataUrl) ?? 0;
     if (itemBytes > 0) totalBytes += itemBytes;
     if (latestTimestamp === null || item.timestamp > latestTimestamp) {
@@ -170,10 +173,10 @@ export function computeLibrarySummary(history: HistoryItem[]): LibrarySummary {
 }
 
 export function filterHistoryItems(
-  history: HistoryItem[],
+  history: HistoryIndexEntry[],
   query: string,
   filter: GalleryFilter
-): HistoryItem[] {
+): HistoryIndexEntry[] {
   let list = history;
 
   if (filter === 'signed') {
@@ -198,7 +201,7 @@ export function filterHistoryItems(
   });
 }
 
-export function buildProvenanceTimeline(item: HistoryItem): ProvenanceEvent[] {
+export function buildProvenanceTimeline(item: HistoryIndexEntry): ProvenanceEvent[] {
   const events: ProvenanceEvent[] = [
     {
       id: `${item.id}-capture`,
@@ -331,6 +334,11 @@ export function formatProofVerdict(result: ProofVerificationResult): {
   if (result.status === 'authentic') {
     if (result.isDerivative) {
       return { tone: 'valid', headline: 'Verified derivative', stamp: 'ECDSA · DERIVATIVE' };
+    }
+    // AUD-004: without an embedded LSB watermark the proof is container-only
+    // and the verdict must not imply full pixel-level integrity.
+    if (!result.hasPixelWatermark) {
+      return { tone: 'valid', headline: 'Verified (container only)', stamp: 'ECDSA · CONTAINER' };
     }
     return { tone: 'valid', headline: 'Verified', stamp: 'ECDSA · VERIFIED' };
   }

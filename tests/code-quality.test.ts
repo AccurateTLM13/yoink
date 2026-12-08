@@ -6,6 +6,7 @@ import vm from 'node:vm';
 import { crc32 } from '../src/utils/proof';
 import { createRandomId, dataUrlToBlob } from '../src/utils/storage';
 import { validateExternalMediaUrl } from '../src/utils/saveDestination';
+import { loadExtensionScript } from './vmSources';
 
 describe('Codacy Security & Error-Prone Remediation Suite', () => {
   it('createRandomId uses Web Crypto CSPRNG and no source file uses Math.random()', () => {
@@ -89,25 +90,40 @@ describe('Codacy Security & Error-Prone Remediation Suite', () => {
     );
   });
 
-  it('CRC32 in proof.ts and offscreen.js computes IEEE 802.3 checksums without signed-Int32 overflowing hex literals', () => {
+  it('CRC32 in the shared proof core computes IEEE 802.3 checksums without signed-Int32 overflowing hex literals', () => {
     // Standard IEEE 802.3 test vector: ASCII "123456789" -> 0xcbf43926 (3421780262)
     const input = new TextEncoder().encode('123456789');
     assert.equal(crc32(input), 3421780262);
 
+    // CRC32 lives in the shared proof core (single implementation consumed by
+    // UI, worker, and offscreen). No context may keep a private copy.
     const offscreenContent = fs.readFileSync(path.resolve('public/offscreen.js'), 'utf8');
     const proofContent = fs.readFileSync(path.resolve('src/utils/proof.ts'), 'utf8');
+    const proofCoreContent = fs.readFileSync(path.resolve('src/utils/proof-core.js'), 'utf8');
+    const backgroundContent = fs.readFileSync(path.resolve('public/background.js'), 'utf8');
+
+    for (const [rel, content] of [
+      ['public/offscreen.js', offscreenContent],
+      ['src/utils/proof.ts', proofContent],
+      ['src/utils/proof-core.js', proofCoreContent],
+      ['public/background.js', backgroundContent],
+    ] as const) {
+      assert.equal(
+        /0xffffffff|0xedb88320/i.test(content),
+        false,
+        `${rel} must not use 0xffffffff or 0xedb88320 literals that coerce to negative Int32 at runtime`
+      );
+    }
 
     assert.equal(
-      /0xffffffff|0xedb88320/i.test(offscreenContent),
+      /function\s+crc32\s*\(/.test(offscreenContent),
       false,
-      'public/offscreen.js must not use 0xffffffff or 0xedb88320 literals that coerce to negative Int32 at runtime'
-    );
-    assert.equal(
-      /0xffffffff|0xedb88320/i.test(proofContent),
-      false,
-      'src/utils/proof.ts must not use 0xffffffff or 0xedb88320 literals that coerce to negative Int32 at runtime'
+      'public/offscreen.js must consume crc32 from the shared proof core instead of redefining it'
     );
 
+    // Evaluate the core next to the offscreen source in a classic-script VM,
+    // exactly like the cross-context proof tests do.
+    const offscreenSource = loadExtensionScript('offscreen.js');
     const ctx = vm.createContext({
       chrome: {
         runtime: {
@@ -119,9 +135,12 @@ describe('Codacy Security & Error-Prone Remediation Suite', () => {
       Uint32Array,
       Uint8Array,
     });
-    vm.runInContext(`${offscreenContent}\n;globalThis.__crc32 = crc32Offscreen;`, ctx);
-    const crc32Offscreen = (ctx as unknown as { __crc32: (b: Uint8Array) => number }).__crc32;
-    assert.equal(crc32Offscreen(input), 3421780262);
+    vm.runInContext(
+      `${offscreenSource}\n;globalThis.__crc32 = crc32;`,
+      ctx
+    );
+    const crc32FromCore = (ctx as unknown as { __crc32: (b: Uint8Array) => number }).__crc32;
+    assert.equal(crc32FromCore(input), 3421780262);
   });
 
   it('src/main.tsx and src/ files avoid forbidden non-null assertions', () => {
